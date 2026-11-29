@@ -1,0 +1,119 @@
+# Kitty Scanner
+
+A cute Windows scanner for Minecraft that checks a running `javaw` process for known cheat signatures and suspicious client artifacts.
+
+The scanner is a desktop app built in Rust with egui. It scans JVM memory, checks the mods folder used by the selected process's game directory, reads loaded library contents, verifies/checks mods and libraries online, checks the Windows DNS cache for any known cheat website and inspects JVM args. It also subtracts signature matches found in Minecraft's `logs/latest.log` so normal game output does not become a false detection.
+
+## Features
+
+- Scans the selected Minecraft/Java process's memory for signature strings
+- Reads the actual mods folder used by the process and skips `*.disabled` jars
+- Verifies enabled mods against Modrinth
+- Reads loaded library provenance from the JVM and verifies jars against Maven/Mojang
+- Checks JVM arguments for suspicious agents and launch flags
+- Detects command-line and loaded JVM agents, with launcher-agent whitelisting
+- Lists native modules loaded by the process and flags unknown DLLs
+- Scans executable memory for manually mapped PE images
+- Detects writable-executable (RWX) memory regions
+- Flags runtime-added JARs, hidden classes, classes without a code source, and classes loaded from directories
+- Checks the Windows DNS resolver cache for known client domains
+- Checks the Windows hosts file for known client domains
+- Filters signature matches found in `logs/latest.log`
+- Exports flagged detections to a timestamped `.txt` report
+
+## How it works
+
+1. Select a running `javaw`/`java` process.
+2. Select which checks you want to run.
+3. The scanner scans the process for cheat signature strings and cross checks matches against the latest Minecraft log.
+4. It reads the running Game directory's mods folder and skips disabled jars.
+5. It attaches a small Java agent to read loaded library jar contents and sources.
+6. It checks for command-line and loaded JVM agents.
+7. It lists native modules, scans executable memory for manually mapped PE images, and checks for RWX memory regions.
+8. It checks class provenance for runtime-added JARs, hidden classes, classes without a code source, and classes loaded from directories.
+9. It checks the DNS cache and hosts file.
+10. It verifies hashes online (if possible).
+11. All flagged detections are shown in the results window and can be exported.
+
+The scanner is read only. It does not modify minecraft files, mods, settings or anything else on your computer.
+
+## Signature data
+
+This repository does **not** include signature strings, detection data, known cheat client hashes, or DNS target lists (this is to prevent signature check leaks and to prevent developers from making bypasses for these).
+
+The following files are intentionally empty placeholders:
+
+- `assets/scan_patterns.tsv`
+- `assets/scan_jvm_args.tsv`
+- `assets/scan_hashes.txt`
+- `assets/scan_dns.txt`
+
+Add your own signature data locally before building if you want detections. Do not commit real signature data to a public repository.
+
+Expected formats:
+
+- `scan_patterns.tsv`: `confidence<TAB>clients<TAB>pattern`
+- `scan_jvm_args.tsv`: `severity<TAB>argument`
+- `scan_hashes.txt`: one SHA-256 hash per line
+- `scan_dns.txt`: one domain or term per line
+
+## Requirements
+
+- Windows 10 or Windows 11
+- Administrator access (the app requests UAC elevation on launch)
+- Rust toolchain
+- A JDK with the attach API for loaded library provenance
+- Internet access for Modrinth/Maven/Mojang verification (this is only optional, offline scans will still work)
+
+## Build
+
+```sh
+cargo build --release
+```
+
+Once built, the executable will be at:
+
+```text
+target/release/kittyscanner.exe
+```
+
+The prebuilt Java agent assets are in `assets/agent`. Their Java sources are in `assets/agent/src`.
+
+## Usage
+
+1. Run `kittyscanner.exe`.
+2. Accept the Windows administrator prompt.
+3. Pick the Minecraft/Java process to scan.
+4. Select the checks you want.
+5. Click **Scan**.
+6. Review the results overlay.
+7. Use **Export .txt** to save all flagged detections to your Downloads folder.
+
+If more than one Java process is running, the app shows a process picker. The scan button stays locked until a Java process is found.
+
+## Privacy and network access
+
+The Scanner runs locally. It reads process memory and the DNS cache, and it reads Minecraft's `logs/latest.log` for log filtering (the scanner does NOT modify or change any of your files).
+
+When online verification is enabled, the scanner sends file hashes only to Modrinth, Maven repositories, or Mojang library repositorys to check whether a mod or library is legit. It does not upload process memory, logs, or detection results anywhere.
+
+## Limitations
+
+- Signature-based detection is not a replacement for server-side anticheat.
+- A clean scan does not guarantee a clean client.
+- Native module detection lists third-party DLLs for review; some legitimate overlays and drivers are unsigned or unusual.
+- Manually mapped PE detection only catches images with intact PE headers.
+- DNS cache results depend on whether Windows allows the cache to be read.
+- The scanner needs administrator access to inspect protected processes and the DNS cache.
+
+## License
+
+MIT License with an attribution requirement. See [LICENSE](LICENSE).
+
+You must credit **iwishforyou and fastanchor** and link back to the original Kitty Scanner repository if you use, copy, modify, distribute, or incorporate this project or a substantial portion of it.
+
+## Credits
+
+by **iwishforyou** and **fastanchor**
+
+---

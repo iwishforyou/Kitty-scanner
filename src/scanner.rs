@@ -15,7 +15,8 @@ use sysinfo::{
     ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
 };
 
-use crate::provenance::{capture_loaded_sources, LoadedSource};
+use crate::native::{self, NativeScan};
+use crate::provenance::{capture_loaded_sources, LoadedSource, ProvenanceCapture};
 
 const PATTERN_DATA: &str = include_str!("../assets/scan_patterns.tsv");
 const JVM_ARG_DATA: &str = include_str!("../assets/scan_jvm_args.tsv");
@@ -175,13 +176,23 @@ pub struct ScanOptions {
     pub mods: bool,
     pub dnscache: bool,
     pub jvm_args: bool,
+    pub jvm_agents: bool,
+    pub native_code: bool,
+    pub rwx_memory: bool,
+    pub hosts_file: bool,
+    pub class_provenance: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Category {
     Javaw,
     Jvm,
+    Agents,
+    Native,
+    Rwx,
+    Classes,
     Dns,
+    Hosts,
     Mods,
     Libraries,
 }
@@ -191,7 +202,12 @@ impl Category {
         match self {
             Self::Javaw => "Javaw strings",
             Self::Jvm => "JVM arguments",
+            Self::Agents => "JVM agents",
+            Self::Native => "Native code",
+            Self::Rwx => "RWX memory",
+            Self::Classes => "Class provenance",
             Self::Dns => "DNS cache",
+            Self::Hosts => "Hosts file",
             Self::Mods => "Mods",
             Self::Libraries => "Libraries",
         }
@@ -201,9 +217,14 @@ impl Category {
         match self {
             Self::Javaw => 0,
             Self::Jvm => 1,
-            Self::Dns => 2,
-            Self::Mods => 3,
-            Self::Libraries => 4,
+            Self::Agents => 2,
+            Self::Native => 3,
+            Self::Rwx => 4,
+            Self::Classes => 5,
+            Self::Dns => 6,
+            Self::Hosts => 7,
+            Self::Mods => 8,
+            Self::Libraries => 9,
         }
     }
 }
@@ -344,7 +365,7 @@ fn run_scan(
         }
     };
 
-    let loaded_sources = if options.library {
+    let loaded_sources = if options.library || options.jvm_agents || options.class_provenance {
         Some(capture_loaded_sources(process))
     } else {
         None
@@ -398,9 +419,43 @@ fn run_scan(
                 scan_dns(db.as_ref(), &mut findings);
                 reporter.progress(1.0);
             }
+            StepKind::Hosts => {
+                scan_hosts_file(db.as_ref(), &mut findings);
+                reporter.progress(1.0);
+            }
             StepKind::JvmArgs => {
                 scan_jvm_args(process, db.as_ref(), &mut findings);
                 reporter.progress(1.0);
+            }
+            StepKind::JvmAgents => {
+                scan_jvm_agents(
+                    process,
+                    loaded_sources.as_ref(),
+                    &mut findings,
+                    |fraction| reporter.progress(fraction),
+                );
+            }
+            StepKind::Native => {
+                scan_native_code(
+                    process,
+                    &mut findings,
+                    |fraction| reporter.progress(fraction),
+                );
+            }
+            StepKind::Rwx => {
+                scan_rwx_memory(
+                    process,
+                    &mut findings,
+                    |fraction| reporter.progress(fraction),
+                );
+            }
+            StepKind::Classes => {
+                scan_class_provenance(
+                    process,
+                    loaded_sources.as_ref(),
+                    &mut findings,
+                    |fraction| reporter.progress(fraction),
+                );
             }
         }
         reporter.end_step(index);
@@ -421,25 +476,45 @@ enum StepKind {
     Mods,
     Libraries,
     Dns,
+    Hosts,
     JvmArgs,
+    JvmAgents,
+    Native,
+    Rwx,
+    Classes,
 }
 
 fn plan_steps(options: ScanOptions) -> Vec<(StepKind, f32)> {
     let mut weights = Vec::new();
     if options.javaw_strings {
-        weights.push((StepKind::JavawStrings, 58.0));
+        weights.push((StepKind::JavawStrings, 49.0));
     }
     if options.mods {
-        weights.push((StepKind::Mods, 15.0));
+        weights.push((StepKind::Mods, 12.0));
     }
     if options.library {
-        weights.push((StepKind::Libraries, 12.0));
+        weights.push((StepKind::Libraries, 9.0));
+    }
+    if options.jvm_agents {
+        weights.push((StepKind::JvmAgents, 7.0));
+    }
+    if options.native_code {
+        weights.push((StepKind::Native, 6.0));
+    }
+    if options.rwx_memory {
+        weights.push((StepKind::Rwx, 3.0));
+    }
+    if options.class_provenance {
+        weights.push((StepKind::Classes, 7.0));
     }
     if options.dnscache {
-        weights.push((StepKind::Dns, 5.0));
+        weights.push((StepKind::Dns, 3.0));
+    }
+    if options.hosts_file {
+        weights.push((StepKind::Hosts, 2.0));
     }
     if options.jvm_args {
-        weights.push((StepKind::JvmArgs, 5.0));
+        weights.push((StepKind::JvmArgs, 4.0));
     }
     let total: f32 = weights.iter().map(|(_, weight)| *weight).sum();
     if total <= 0.0 {
@@ -745,6 +820,662 @@ fn classify_jvm_arg(argument: &str, severity: u8) -> (Severity, &'static str) {
     } else {
         (Severity::Info, "Loader argument noted")
     }
+}
+
+fn scan_hosts_file(db: Option<&SignatureDb>, findings: &mut Vec<Finding>) {
+    let terms = db.map(|db| db.dns_terms.as_slice()).unwrap_or(&[]);
+    let path = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"))
+        .join("System32")
+        .join("drivers")
+        .join("etc")
+        .join("hosts");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            findings.push(Finding::new(
+                Category::Hosts,
+                Severity::Warn,
+                "Hosts file could not be read",
+                format!("{} · {error}", path.display()),
+            ));
+            return;
+        }
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut entries = 0usize;
+    let mut hits = 0usize;
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(ip) = parts.next() else {
+            continue;
+        };
+        for domain in parts {
+            let domain = domain.trim_matches('.').to_ascii_lowercase();
+            if domain.is_empty() {
+                continue;
+            }
+            entries += 1;
+            let matched = terms.iter().find(|term| domain.contains(term.as_str()));
+            if let Some(term) = matched {
+                hits += 1;
+                findings.push(Finding::new(
+                    Category::Hosts,
+                    Severity::Critical,
+                    format!("Hosts file entry: {term}"),
+                    format!("{domain} -> {ip}"),
+                ));
+            }
+        }
+    }
+    if hits == 0 {
+        findings.push(Finding::new(
+            Category::Hosts,
+            Severity::Info,
+            "Hosts file looks clean",
+            format!("{entries} host entr{} checked against the client-domain list.", if entries == 1 { "y" } else { "ies" }),
+        ));
+    } else {
+        findings.push(Finding::new(
+            Category::Hosts,
+            Severity::Info,
+            "Hosts file checked",
+            format!("{entries} host entr{} checked · {hits} matching entr{}.", if entries == 1 { "y" } else { "ies" }, if hits == 1 { "y" } else { "ies" }),
+        ));
+    }
+}
+
+fn scan_native_code(
+    process: &JavaProcess,
+    findings: &mut Vec<Finding>,
+    mut progress: impl FnMut(f32),
+) {
+    let result = match native::scan(process.pid, &mut progress) {
+        Ok(result) => result,
+        Err(error) => {
+            findings.push(Finding::new(
+                Category::Native,
+                Severity::Warn,
+                "Native code scan failed",
+                error,
+            ));
+            return;
+        }
+    };
+    report_native_scan(result, findings);
+}
+
+fn report_native_scan(result: NativeScan, findings: &mut Vec<Finding>) {
+    let mut unknown = 0usize;
+    for module in &result.modules {
+        if is_known_native_module(&module.path) {
+            continue;
+        }
+        unknown += 1;
+        let lower = module.path.to_ascii_lowercase().replace('/', "\\");
+        let (severity, label) = if lower.contains("\\mods\\")
+            || lower.contains("\\.minecraft\\")
+        {
+            (Severity::Critical, "Native module loaded from game folder")
+        } else if lower.contains("\\temp\\") || lower.contains("\\appdata\\") {
+            (Severity::Warn, "Unknown native module")
+        } else {
+            (Severity::Warn, "Third-party native module")
+        };
+        findings.push(Finding::new(
+            Category::Native,
+            severity,
+            format!("{label}: {}", module.name),
+            format!(
+                "{} · base 0x{:X} · {} bytes",
+                module.path, module.base, module.size
+            ),
+        ));
+    }
+
+    for image in &result.manual_images {
+        findings.push(Finding::new(
+            Category::Native,
+            Severity::Critical,
+            "Manually mapped PE image detected",
+            format!(
+                "Base 0x{:X} · region {} bytes · image {} bytes · machine 0x{:X}",
+                image.base, image.region_size, image.image_size, image.machine
+            ),
+        ));
+    }
+
+    findings.push(Finding::new(
+        Category::Native,
+        Severity::Info,
+        "Native code scanned",
+        format!(
+            "{} native module(s) inspected · {} unknown · {} manually mapped image(s)",
+            result.modules.len(),
+            unknown,
+            result.manual_images.len()
+        ),
+    ));
+}
+
+fn scan_rwx_memory(
+    process: &JavaProcess,
+    findings: &mut Vec<Finding>,
+    mut progress: impl FnMut(f32),
+) {
+    let result = match native::scan(process.pid, &mut progress) {
+        Ok(result) => result,
+        Err(error) => {
+            findings.push(Finding::new(
+                Category::Rwx,
+                Severity::Warn,
+                "RWX memory scan failed",
+                error,
+            ));
+            return;
+        }
+    };
+    let mut bytes = 0u64;
+    for region in &result.rwx_regions {
+        bytes += region.size as u64;
+        let protection = if region.protection & 0xFF == 0x40 {
+            "RWX"
+        } else {
+            "RWX copy"
+        };
+        let region_type = if region.region_type == 0x20000 {
+            "private"
+        } else if region.region_type == 0x40000 {
+            "mapped"
+        } else if region.region_type == 0x1000000 {
+            "image"
+        } else {
+            "unknown"
+        };
+        let severity = if region.region_type == 0x20000 {
+            Severity::Info
+        } else {
+            Severity::Warn
+        };
+        findings.push(Finding::new(
+            Category::Rwx,
+            severity,
+            "RWX memory region",
+            format!(
+                "Base 0x{:X} · {} bytes · {} · {}",
+                region.base, region.size, region_type, protection
+            ),
+        ));
+    }
+    findings.push(Finding::new(
+        Category::Rwx,
+        Severity::Info,
+        "RWX memory scanned",
+        format!(
+            "{} writable-executable region(s) · {:.1} MB",
+            result.rwx_regions.len(),
+            bytes as f64 / (1024.0 * 1024.0)
+        ),
+    ));
+}
+
+fn scan_class_provenance(
+    process: &JavaProcess,
+    loaded_sources: Option<&Result<ProvenanceCapture, String>>,
+    findings: &mut Vec<Finding>,
+    mut progress: impl FnMut(f32),
+) {
+    let capture = match loaded_sources {
+        Some(Ok(capture)) => capture,
+        Some(Err(error)) => {
+            findings.push(Finding::new(
+                Category::Classes,
+                Severity::Warn,
+                "Class provenance unavailable",
+                format!("The classloader agent could not read loaded classes: {error}"),
+            ));
+            progress(1.0);
+            return;
+        }
+        None => {
+            progress(1.0);
+            return;
+        }
+    };
+    let known = KnownProvenance::new(process);
+    let mut runtime_jars = 0usize;
+    let mut hidden_classes = 0usize;
+    let mut no_source = 0usize;
+    let mut directory_classes = 0usize;
+    let mut shown_jars = 0usize;
+    let mut shown_hidden = 0usize;
+    let mut shown_no_source = 0usize;
+    let mut shown_directories = 0usize;
+
+    for source in &capture.sources {
+        if known.is_known_source(&source.path) {
+            continue;
+        }
+        runtime_jars += 1;
+        if shown_jars >= 30 {
+            continue;
+        }
+        shown_jars += 1;
+        let name = source
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source.path.to_string_lossy().into_owned());
+        findings.push(Finding::new(
+            Category::Classes,
+            Severity::Warn,
+            format!("Runtime-added JAR loaded: {name}"),
+            source.path.to_string_lossy(),
+        ));
+    }
+
+    for class in &capture.classes {
+        if class.proxy || is_jdk_class(&class.name) {
+            continue;
+        }
+        let source = class.code_source.as_str();
+        let source_path = source.strip_prefix("file:").unwrap_or(source);
+        let missing_source = source.is_empty() || source == "NONE" || source == "ERROR";
+        let source_known = !missing_source && known.is_known_source(Path::new(source_path));
+        let source_is_directory =
+            !missing_source && Path::new(source_path).is_dir() && !source_known;
+
+        if class.hidden && !source_known {
+            hidden_classes += 1;
+            if shown_hidden < 40 {
+                shown_hidden += 1;
+                findings.push(Finding::new(
+                    Category::Classes,
+                    Severity::Warn,
+                    format!("Hidden class defined: {}", class.name),
+                    format!("{} · {}", class.loader, class.code_source),
+                ));
+            }
+        }
+
+        if missing_source && class.loader != "BOOTSTRAP" && !class.anonymous {
+            no_source += 1;
+            if shown_no_source < 40 {
+                shown_no_source += 1;
+                findings.push(Finding::new(
+                    Category::Classes,
+                    Severity::Warn,
+                    format!("Class without code source: {}", class.name),
+                    format!("loader: {}", class.loader),
+                ));
+            }
+        }
+
+        if source_is_directory {
+            directory_classes += 1;
+            if shown_directories < 20 {
+                shown_directories += 1;
+                findings.push(Finding::new(
+                    Category::Classes,
+                    Severity::Warn,
+                    format!("Class loaded from directory: {}", class.name),
+                    format!("{} · {}", class.loader, class.code_source),
+                ));
+            }
+        }
+    }
+
+    findings.push(Finding::new(
+        Category::Classes,
+        Severity::Info,
+        "Class provenance scanned",
+        format!(
+            "{} loaded classes · {} runtime-added JAR(s) · {} hidden class(es) · {} without source · {} from directories",
+            capture.classes.len(),
+            runtime_jars,
+            hidden_classes,
+            no_source,
+            directory_classes
+        ),
+    ));
+    progress(1.0);
+}
+
+struct KnownProvenance {
+    game_dir: Option<String>,
+    classpath: Vec<String>,
+}
+
+impl KnownProvenance {
+    fn new(process: &JavaProcess) -> Self {
+        let game_dir = find_mods_dir(process)
+            .and_then(|mods| mods.parent().map(Path::to_path_buf))
+            .map(|path| path.to_string_lossy().to_ascii_lowercase().replace('/', "\\"));
+        let classpath = classpath_entries(process)
+            .iter()
+            .map(|path| path.to_string_lossy().to_ascii_lowercase().replace('/', "\\"))
+            .collect();
+        Self {
+            game_dir,
+            classpath,
+        }
+    }
+
+    fn is_known_source(&self, path: &Path) -> bool {
+        let lower = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        if lower.contains("provenance-agent.jar") || lower.contains("kittyscanner-provenance") {
+            return true;
+        }
+        if lower.starts_with("c:\\windows\\")
+            || lower.contains("\\jdk")
+            || lower.contains("\\jre")
+            || lower.contains("\\java\\")
+            || lower.contains("\\zulu")
+            || lower.contains("\\temurin")
+            || lower.contains("\\corretto")
+            || lower.contains("\\graalvm")
+            || lower.contains("\\mods\\")
+            || lower.contains("\\libraries\\")
+            || lower.contains("\\meta\\libraries\\")
+            || lower.contains("\\meta\\natives\\")
+        {
+            return true;
+        }
+        if let Some(game_dir) = &self.game_dir {
+            let prefix = format!("{game_dir}\\");
+            if lower == *game_dir || lower.starts_with(&prefix) {
+                return true;
+            }
+        }
+        if self.classpath.iter().any(|entry| {
+            lower == *entry || lower.starts_with(&format!("{entry}\\"))
+        }) {
+            return true;
+        }
+        [
+            "theseus",
+            "modrinth",
+            "curseforge",
+            "prism",
+            "multimc",
+            "authlib-injector",
+        ]
+        .iter()
+        .any(|name| lower.contains(name))
+    }
+}
+
+fn classpath_entries(process: &JavaProcess) -> Vec<PathBuf> {
+    let cwd = process.cwd.as_deref();
+    let mut entries = Vec::new();
+    let mut index = 0usize;
+    while index < process.args.len() {
+        let arg = &process.args[index];
+        let is_classpath = arg.eq_ignore_ascii_case("-cp")
+            || arg.eq_ignore_ascii_case("-classpath")
+            || arg.eq_ignore_ascii_case("--class-path")
+            || arg.eq_ignore_ascii_case("-p")
+            || arg.eq_ignore_ascii_case("--module-path");
+        if is_classpath {
+            if let Some(value) = process.args.get(index + 1) {
+                add_classpath(&mut entries, value, cwd);
+            }
+        }
+        if let Some(value) = arg.strip_prefix("-Djava.class.path=") {
+            add_classpath(&mut entries, value, cwd);
+        }
+        index += 1;
+    }
+    entries
+}
+
+fn add_classpath(entries: &mut Vec<PathBuf>, value: &str, cwd: Option<&Path>) {
+    for part in value.split(';') {
+        let part = clean_arg(part);
+        if part.is_empty() || part == "*" {
+            continue;
+        }
+        entries.push(resolve_path(Path::new(part), cwd));
+    }
+}
+
+fn is_jdk_class(name: &str) -> bool {
+    [
+        "java.",
+        "javax.",
+        "jdk.",
+        "sun.",
+        "com.sun.",
+        "org.w3c.",
+        "org.xml.",
+        "org.ietf.",
+        "org.jcp.",
+        "netscape.",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+fn is_known_native_module(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase().replace('/', "\\");
+    lower.starts_with("c:\\windows\\")
+        || lower.contains("\\jdk")
+        || lower.contains("\\jre")
+        || lower.contains("\\java\\")
+        || lower.contains("\\zulu")
+        || lower.contains("\\temurin")
+        || lower.contains("\\corretto")
+        || lower.contains("\\graalvm")
+        || lower.contains("\\meta\\natives\\")
+        || lower.contains("\\natives\\")
+        || lower.contains("\\lwjgl")
+        || lower.contains("\\openal")
+        || lower.contains("\\glfw")
+        || lower.contains("\\jemalloc")
+        || lower.contains("\\jna")
+        || lower.contains("\\netty")
+        || lower.contains("\\lz4")
+        || lower.contains("\\zstd")
+        || lower.contains("\\jinput")
+        || lower.contains("\\discord")
+        || lower.contains("\\tracy")
+        || lower.contains("\\renderdoc")
+}
+
+fn scan_jvm_agents(
+    process: &JavaProcess,
+    loaded_sources: Option<&Result<ProvenanceCapture, String>>,
+    findings: &mut Vec<Finding>,
+    mut progress: impl FnMut(f32),
+) {
+    let mut agents: BTreeMap<String, AgentRecord> = BTreeMap::new();
+    for arg in &process.args {
+        let trimmed = arg.trim().trim_matches('"');
+        let lower = trimmed.to_ascii_lowercase();
+        let (prefix, native_agent) = if lower.starts_with("-javaagent:") {
+            ("-javaagent:", false)
+        } else if lower.starts_with("-agentpath:") {
+            ("-agentpath:", true)
+        } else if lower.starts_with("-agentlib:") {
+            ("-agentlib:", true)
+        } else {
+            continue;
+        };
+        let raw = &trimmed[prefix.len()..];
+        let path_part = raw.split('=').next().unwrap_or(raw).trim().trim_matches('"');
+        if path_part.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(path_part);
+        if is_own_agent(&path) {
+            continue;
+        }
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        agents.entry(key).or_insert_with(|| AgentRecord {
+            path,
+            source: "command line".to_owned(),
+            manifest_class: None,
+            native_agent,
+        });
+    }
+    progress(0.1);
+
+    match loaded_sources {
+        Some(Ok(capture)) => {
+            let sources = &capture.sources;
+            let total = sources.len().max(1);
+            for (index, source) in sources.iter().enumerate() {
+                if !is_own_agent(&source.path) {
+                    if let Some(class) = read_agent_manifest(&source.path) {
+                        let key = source.path.to_string_lossy().to_ascii_lowercase();
+                        let entry = agents.entry(key).or_insert_with(|| AgentRecord {
+                            path: source.path.clone(),
+                            source: "loaded jar".to_owned(),
+                            manifest_class: None,
+                            native_agent: false,
+                        });
+                        entry.manifest_class = Some(class);
+                        if entry.source != "command line" {
+                            entry.source = "loaded jar".to_owned();
+                        }
+                    }
+                }
+                progress(0.1 + 0.9 * (index + 1) as f32 / total as f32);
+            }
+        }
+        Some(Err(error)) => {
+            findings.push(Finding::new(
+                Category::Agents,
+                Severity::Warn,
+                "Loaded agent JAR scan unavailable",
+                format!("The classloader agent could not read loaded jar sources: {error}"),
+            ));
+        }
+        None => {}
+    }
+    progress(1.0);
+
+    let mut count = 0usize;
+    for agent in agents.values() {
+        let name = agent
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| agent.path.to_string_lossy().into_owned());
+        let known = is_known_launcher_agent(&agent.path);
+        let lower = name.to_ascii_lowercase();
+        let debug = lower.contains("jdwp");
+        let (severity, title) = if debug {
+            (Severity::Warn, "Debug JVM agent")
+        } else if known {
+            (
+                Severity::Info,
+                if agent.native_agent {
+                    "Launcher native agent"
+                } else {
+                    "Launcher Java agent"
+                },
+            )
+        } else {
+            (
+                Severity::Critical,
+                if agent.native_agent {
+                    "Native JVM agent"
+                } else {
+                    "Loaded JVM agent"
+                },
+            )
+        };
+        let mut detail = format!("{} · {}", agent.source, agent.path.display());
+        if let Some(class) = &agent.manifest_class {
+            detail = format!("Agent-Class: {class} · {detail}");
+        }
+        findings.push(Finding::new(
+            Category::Agents,
+            severity,
+            format!("{title}: {name}"),
+            detail,
+        ));
+        count += 1;
+    }
+    if count == 0 {
+        findings.push(Finding::new(
+            Category::Agents,
+            Severity::Info,
+            "No runtime JVM agents detected",
+            "No command-line agents or loaded agent JARs were found.",
+        ));
+    } else {
+        findings.push(Finding::new(
+            Category::Agents,
+            Severity::Info,
+            format!("{count} runtime JVM agent(s) detected"),
+            "Command-line agents and loaded agent JARs reviewed.",
+        ));
+    }
+}
+
+struct AgentRecord {
+    path: PathBuf,
+    source: String,
+    manifest_class: Option<String>,
+    native_agent: bool,
+}
+
+fn is_own_agent(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("provenance-agent.jar") || lower.contains("kittyscanner-provenance")
+}
+
+fn is_known_launcher_agent(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    ["theseus", "modrinth", "curseforge", "prism", "multimc", "authlib-injector"]
+        .iter()
+        .any(|name| lower.contains(name))
+}
+
+fn read_agent_manifest(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut manifest = archive.by_name("META-INF/MANIFEST.MF").ok()?;
+    let mut text = String::new();
+    manifest.read_to_string(&mut text).ok()?;
+    let mut entries = Vec::new();
+    let mut current = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(' ') {
+            current.push_str(rest);
+        } else {
+            if !current.is_empty() {
+                entries.push(std::mem::take(&mut current));
+            }
+            current.push_str(line);
+        }
+    }
+    if !current.is_empty() {
+        entries.push(current);
+    }
+    for entry in entries {
+        let Some((key, value)) = entry.split_once(':') else {
+            continue;
+        };
+        let key = key.trim().to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "agent-class" | "premain-class" | "launcher-agent-class"
+        ) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn scan_dns(db: Option<&SignatureDb>, findings: &mut Vec<Finding>) {
@@ -1471,7 +2202,7 @@ fn scan_mod_folder(
 }
 
 fn scan_loaded_libraries(
-    loaded_sources: Option<&Result<Vec<LoadedSource>, String>>,
+    loaded_sources: Option<&Result<ProvenanceCapture, String>>,
     process: &JavaProcess,
     db: Option<&SignatureDb>,
     findings: &mut Vec<Finding>,
@@ -1479,7 +2210,7 @@ fn scan_loaded_libraries(
     mut progress: impl FnMut(f32),
 ) {
     let sources = match loaded_sources {
-        Some(Ok(sources)) => sources,
+        Some(Ok(capture)) => &capture.sources,
         Some(Err(error)) => {
             findings.push(Finding::new(
                 Category::Libraries,

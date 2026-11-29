@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,7 +20,23 @@ pub struct LoadedSource {
     pub class_count: u64,
 }
 
-pub fn capture_loaded_sources(process: &JavaProcess) -> Result<Vec<LoadedSource>, String> {
+#[derive(Clone, Debug)]
+pub struct LoadedClass {
+    pub name: String,
+    pub loader: String,
+    pub code_source: String,
+    pub hidden: bool,
+    pub anonymous: bool,
+    pub proxy: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProvenanceCapture {
+    pub sources: Vec<LoadedSource>,
+    pub classes: Vec<LoadedClass>,
+}
+
+pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture, String> {
     #[cfg(not(windows))]
     {
         let _ = process;
@@ -89,38 +105,55 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<Vec<LoadedSource>
         let _ = fs::remove_file(&report);
 
         let mut sources: HashMap<PathBuf, u64> = HashMap::new();
+        let mut classes = Vec::new();
         for line in text.lines() {
             let mut fields = line.split('\t');
-            let Some(_name) = fields.next() else { continue };
-            let Some(_loader) = fields.next() else { continue };
+            let Some(name) = fields.next() else { continue };
+            let Some(loader) = fields.next() else { continue };
             let Some(code_source) = fields.next() else { continue };
-            let _hidden = fields.next();
-            let code_source = code_source.trim();
-            if code_source.is_empty()
-                || code_source == "NONE"
-                || code_source == "ERROR"
-                || !code_source.starts_with("file:")
-                    && !Path::new(code_source).is_absolute()
+            let hidden = fields.next().map(|value| value == "true").unwrap_or(false);
+            let _synthetic = fields.next();
+            let anonymous = fields.next().map(|value| value == "true").unwrap_or(false);
+            let proxy = fields.next().map(|value| value == "true").unwrap_or(false);
+            let code_source = code_source.trim().to_owned();
+            let lower_source = code_source.to_ascii_lowercase();
+            if lower_source.contains("provenance-agent.jar")
+                || lower_source.contains("kittyscanner-provenance")
             {
                 continue;
             }
-            let path = PathBuf::from(code_source);
-            if !path.is_file()
-                || !path
+            if code_source.is_empty() || code_source == "NONE" || code_source == "ERROR" {
+                classes.push(LoadedClass {
+                    name: name.to_owned(),
+                    loader: loader.to_owned(),
+                    code_source,
+                    hidden,
+                    anonymous,
+                    proxy,
+                });
+                continue;
+            }
+            let path_text = code_source.strip_prefix("file:").unwrap_or(&code_source);
+            let path = PathBuf::from(path_text);
+            if path.is_file()
+                && path
                     .extension()
-                    .map(|e| e.eq_ignore_ascii_case("jar") || e.eq_ignore_ascii_case("zip"))
+                    .map(|extension| {
+                        extension.eq_ignore_ascii_case("jar")
+                            || extension.eq_ignore_ascii_case("zip")
+                    })
                     .unwrap_or(false)
             {
-                continue;
+                *sources.entry(path).or_insert(0) += 1;
             }
-            if path
-                .file_name()
-                .map(|name| name.eq_ignore_ascii_case("provenance-agent.jar"))
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            *sources.entry(path).or_insert(0) += 1;
+            classes.push(LoadedClass {
+                name: name.to_owned(),
+                loader: loader.to_owned(),
+                code_source,
+                hidden,
+                anonymous,
+                proxy,
+            });
         }
 
         let mut out: Vec<LoadedSource> = sources
@@ -128,10 +161,10 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<Vec<LoadedSource>
             .map(|(path, class_count)| LoadedSource { path, class_count })
             .collect();
         out.sort_by(|a, b| a.path.cmp(&b.path));
-        if out.is_empty() {
-            return Err("The agent returned no loaded jar sources.".to_owned());
-        }
-        Ok(out)
+        Ok(ProvenanceCapture {
+            sources: out,
+            classes,
+        })
     }
 }
 

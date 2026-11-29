@@ -42,6 +42,11 @@ struct Checks {
     mods: bool,
     dnscache: bool,
     jvm: bool,
+    agents: bool,
+    native: bool,
+    rwx: bool,
+    hosts: bool,
+    classes: bool,
 }
 
 impl Default for Checks {
@@ -52,6 +57,11 @@ impl Default for Checks {
             mods: true,
             dnscache: true,
             jvm: true,
+            agents: true,
+            native: true,
+            rwx: true,
+            hosts: true,
+            classes: true,
         }
     }
 }
@@ -64,6 +74,11 @@ impl Checks {
             self.mods,
             self.dnscache,
             self.jvm,
+            self.agents,
+            self.native,
+            self.rwx,
+            self.hosts,
+            self.classes,
         ]
         .into_iter()
         .filter(|enabled| *enabled)
@@ -77,6 +92,11 @@ impl Checks {
             mods: self.mods,
             dnscache: self.dnscache,
             jvm_args: self.jvm,
+            jvm_agents: self.agents,
+            native_code: self.native,
+            rwx_memory: self.rwx,
+            hosts_file: self.hosts,
+            class_provenance: self.classes,
         }
     }
 }
@@ -89,6 +109,11 @@ enum RowKind {
     Mods,
     Dns,
     Jvm,
+    Agents,
+    Native,
+    Rwx,
+    Classes,
+    Hosts,
 }
 
 impl RowKind {
@@ -100,6 +125,11 @@ impl RowKind {
             Self::Mods => "mods",
             Self::Dns => "dnscache",
             Self::Jvm => "jvm",
+            Self::Agents => "agents",
+            Self::Native => "native",
+            Self::Rwx => "rwx",
+            Self::Classes => "classes",
+            Self::Hosts => "hosts",
         }
     }
 
@@ -111,6 +141,11 @@ impl RowKind {
             Self::Mods => "Mods",
             Self::Dns => "Dnscache scanning",
             Self::Jvm => "JVM arguments scanning",
+            Self::Agents => "Runtime agent scanning",
+            Self::Native => "Native code scanning",
+            Self::Rwx => "RWX memory scanning",
+            Self::Classes => "Class provenance scanning",
+            Self::Hosts => "Hosts file scanning",
         }
     }
 
@@ -129,6 +164,11 @@ impl RowKind {
             Self::Mods => Some(checks.mods),
             Self::Dns => Some(checks.dnscache),
             Self::Jvm => Some(checks.jvm),
+            Self::Agents => Some(checks.agents),
+            Self::Native => Some(checks.native),
+            Self::Rwx => Some(checks.rwx),
+            Self::Classes => Some(checks.classes),
+            Self::Hosts => Some(checks.hosts),
             Self::Hash => None,
         }
     }
@@ -140,6 +180,11 @@ impl RowKind {
             Self::Mods => checks.mods = value,
             Self::Dns => checks.dnscache = value,
             Self::Jvm => checks.jvm = value,
+            Self::Agents => checks.agents = value,
+            Self::Native => checks.native = value,
+            Self::Rwx => checks.rwx = value,
+            Self::Classes => checks.classes = value,
+            Self::Hosts => checks.hosts = value,
             Self::Hash => {}
         }
     }
@@ -297,7 +342,7 @@ impl KittyScannerApp {
             SOFT_TEXT,
         );
 
-        let mut rows = Vec::with_capacity(6);
+        let mut rows = Vec::with_capacity(11);
         let mut row_y = content.top() + 94.0;
         push_row(&mut rows, RowKind::Javaw, &mut row_y, content, 44.0);
         push_row(&mut rows, RowKind::Hash, &mut row_y, content, 44.0);
@@ -307,6 +352,11 @@ impl KittyScannerApp {
         }
         push_row(&mut rows, RowKind::Dns, &mut row_y, content, 44.0);
         push_row(&mut rows, RowKind::Jvm, &mut row_y, content, 44.0);
+        push_row(&mut rows, RowKind::Agents, &mut row_y, content, 44.0);
+        push_row(&mut rows, RowKind::Native, &mut row_y, content, 44.0);
+        push_row(&mut rows, RowKind::Rwx, &mut row_y, content, 44.0);
+        push_row(&mut rows, RowKind::Classes, &mut row_y, content, 44.0);
+        push_row(&mut rows, RowKind::Hosts, &mut row_y, content, 44.0);
 
         let modal_open = self.modal_open();
         let interactive = !self.scanning() && !modal_open;

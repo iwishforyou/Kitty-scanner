@@ -1,9 +1,11 @@
-#![allow(dead_code)]
+﻿#![allow(dead_code)]
 
 #[path = "../src/scanner.rs"]
 mod scanner;
 #[path = "../src/provenance.rs"]
 mod provenance;
+#[path = "../src/native.rs"]
+mod native;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -17,7 +19,7 @@ fn main() {
     let processes = list_java_processes().expect("process list");
     for process in &processes {
         println!(
-            "PID {} · {} · {:?} · {:?}",
+            "PID {} Â· {} Â· {:?} Â· {:?}",
             process.pid,
             process.short_label(),
             process.cwd,
@@ -50,6 +52,11 @@ fn main() {
             mods: true,
             dnscache: true,
             jvm_args: true,
+            jvm_agents: true,
+            native_code: true,
+            rwx_memory: true,
+            hosts_file: true,
+            class_provenance: true,
         },
         ctx,
         Arc::new(AtomicBool::new(false)),
@@ -63,7 +70,7 @@ fn main() {
             }
             ScanEvent::Done(report) => {
                 println!(
-                    "\nDONE in {:.1}s · {} issues · {} total findings\n",
+                    "\nDONE in {:.1}s Â· {} issues Â· {} total findings\n",
                     report.duration.as_secs_f32(),
                     report.issues(),
                     report.findings.len()
@@ -79,7 +86,7 @@ fn main() {
                     println!("== {category} ==");
                     for finding in findings.into_iter().take(40) {
                         println!(
-                            "  [{:?}] {} — {}",
+                            "  [{:?}] {} â€” {}",
                             finding.severity, finding.title, finding.detail
                         );
                     }
@@ -89,3 +96,4 @@ fn main() {
         }
     }
 }
+

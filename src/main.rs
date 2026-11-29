@@ -1,8 +1,9 @@
-#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+﻿#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod app;
 mod avatar;
 mod background;
+mod native;
 mod paint;
 mod provenance;
 mod scanner;
@@ -175,3 +176,4 @@ fn remove_window_border(cc: &eframe::CreationContext<'_>) {
         );
     }
 }
+
