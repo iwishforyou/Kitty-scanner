@@ -16,6 +16,10 @@ The scanner is a desktop app built in Rust with egui. It scans JVM memory, check
 - Scans executable memory for manually mapped PE images
 - Detects writable-executable (RWX) memory regions
 - Flags runtime-added JARs, hidden classes, classes without a code source, and classes loaded from directories
+- Matches every loaded class against the vanilla client jar and every loaded mod/library
+- Compares class-file bytes for vanilla replacements and external source matches
+- Flags unknown classes and classes from unverified mods or libraries
+- Flags every mixin whose source mod or library is not verified
 - Checks the Windows DNS resolver cache for known client domains
 - Checks the Windows hosts file for known client domains
 - Filters signature matches found in `logs/latest.log`
@@ -31,9 +35,11 @@ The scanner is a desktop app built in Rust with egui. It scans JVM memory, check
 6. It checks for command-line and loaded JVM agents.
 7. It lists native modules, scans executable memory for manually mapped PE images, and checks for RWX memory regions.
 8. It checks class provenance for runtime-added JARs, hidden classes, classes without a code source, and classes loaded from directories.
-9. It checks the DNS cache and hosts file.
-10. It verifies hashes online (if possible).
-11. All flagged detections are shown in the results window and can be exported.
+9. It maps every loaded class to its code source, compares vanilla-named classes against the loaded Minecraft jar, and compares other classes against every enabled mod and loaded library.
+10. It reads mixin configs from mods and libraries and flags every mixin entry whose source is not verified.
+11. It checks the DNS cache and hosts file.
+12. It verifies hashes online (if possible).
+13. All flagged detections are shown in the results window and can be exported.
 
 The scanner is read only. It does not modify minecraft files, mods, settings or anything else on your computer.
 
@@ -103,6 +109,8 @@ When online verification is enabled, the scanner sends file hashes only to Modri
 - A clean scan does not guarantee a clean client.
 - Native module detection lists third-party DLLs for review; some legitimate overlays and drivers are unsigned or unusual.
 - Manually mapped PE detection only catches images with intact PE headers.
+- Class matching uses the class files from each loaded class's code source. The JDK does not expose currently transformed bytecode, so runtime mixin transformations are audited through the mixin scan instead.
+- Class and mixin verification is strict: offline checks, unknown hashes, and mods/libraries missing from Modrinth or the checked Maven repositories are reported.
 - DNS cache results depend on whether Windows allows the cache to be read.
 - The scanner needs administrator access to inspect protected processes and the DNS cache.
 

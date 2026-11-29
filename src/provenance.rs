@@ -26,6 +26,7 @@ pub struct LoadedClass {
     pub loader: String,
     pub code_source: String,
     pub hidden: bool,
+    pub synthetic: bool,
     pub anonymous: bool,
     pub proxy: bool,
 }
@@ -112,7 +113,7 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture
             let Some(loader) = fields.next() else { continue };
             let Some(code_source) = fields.next() else { continue };
             let hidden = fields.next().map(|value| value == "true").unwrap_or(false);
-            let _synthetic = fields.next();
+            let synthetic = fields.next().map(|value| value == "true").unwrap_or(false);
             let anonymous = fields.next().map(|value| value == "true").unwrap_or(false);
             let proxy = fields.next().map(|value| value == "true").unwrap_or(false);
             let code_source = code_source.trim().to_owned();
@@ -128,6 +129,7 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture
                     loader: loader.to_owned(),
                     code_source,
                     hidden,
+                    synthetic,
                     anonymous,
                     proxy,
                 });
@@ -151,6 +153,7 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture
                 loader: loader.to_owned(),
                 code_source,
                 hidden,
+                synthetic,
                 anonymous,
                 proxy,
             });

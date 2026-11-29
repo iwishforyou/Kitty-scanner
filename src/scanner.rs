@@ -181,6 +181,8 @@ pub struct ScanOptions {
     pub rwx_memory: bool,
     pub hosts_file: bool,
     pub class_provenance: bool,
+    pub class_matching: bool,
+    pub mixins: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -191,6 +193,8 @@ pub enum Category {
     Native,
     Rwx,
     Classes,
+    ClassMatching,
+    Mixins,
     Dns,
     Hosts,
     Mods,
@@ -206,6 +210,8 @@ impl Category {
             Self::Native => "Native code",
             Self::Rwx => "RWX memory",
             Self::Classes => "Class provenance",
+            Self::ClassMatching => "Class matching",
+            Self::Mixins => "Mixins",
             Self::Dns => "DNS cache",
             Self::Hosts => "Hosts file",
             Self::Mods => "Mods",
@@ -221,10 +227,12 @@ impl Category {
             Self::Native => 3,
             Self::Rwx => 4,
             Self::Classes => 5,
-            Self::Dns => 6,
-            Self::Hosts => 7,
-            Self::Mods => 8,
-            Self::Libraries => 9,
+            Self::ClassMatching => 6,
+            Self::Mixins => 7,
+            Self::Dns => 8,
+            Self::Hosts => 9,
+            Self::Mods => 10,
+            Self::Libraries => 11,
         }
     }
 }
@@ -365,7 +373,12 @@ fn run_scan(
         }
     };
 
-    let loaded_sources = if options.library || options.jvm_agents || options.class_provenance {
+    let loaded_sources = if options.library
+        || options.jvm_agents
+        || options.class_provenance
+        || options.class_matching
+        || options.mixins
+    {
         Some(capture_loaded_sources(process))
     } else {
         None
@@ -457,6 +470,26 @@ fn run_scan(
                     |fraction| reporter.progress(fraction),
                 );
             }
+            StepKind::ClassMatching => {
+                scan_class_matching(
+                    process,
+                    loaded_sources.as_ref(),
+                    db.as_ref(),
+                    &mut findings,
+                    &mut online,
+                    |fraction| reporter.progress(fraction),
+                );
+            }
+            StepKind::Mixins => {
+                scan_mixins(
+                    process,
+                    loaded_sources.as_ref(),
+                    db.as_ref(),
+                    &mut findings,
+                    &mut online,
+                    |fraction| reporter.progress(fraction),
+                );
+            }
         }
         reporter.end_step(index);
     }
@@ -482,39 +515,47 @@ enum StepKind {
     Native,
     Rwx,
     Classes,
+    ClassMatching,
+    Mixins,
 }
 
 fn plan_steps(options: ScanOptions) -> Vec<(StepKind, f32)> {
     let mut weights = Vec::new();
     if options.javaw_strings {
-        weights.push((StepKind::JavawStrings, 49.0));
+        weights.push((StepKind::JavawStrings, 44.0));
     }
     if options.mods {
-        weights.push((StepKind::Mods, 12.0));
+        weights.push((StepKind::Mods, 10.0));
     }
     if options.library {
-        weights.push((StepKind::Libraries, 9.0));
+        weights.push((StepKind::Libraries, 8.0));
     }
     if options.jvm_agents {
-        weights.push((StepKind::JvmAgents, 7.0));
+        weights.push((StepKind::JvmAgents, 5.0));
     }
     if options.native_code {
-        weights.push((StepKind::Native, 6.0));
+        weights.push((StepKind::Native, 5.0));
     }
     if options.rwx_memory {
         weights.push((StepKind::Rwx, 3.0));
     }
     if options.class_provenance {
-        weights.push((StepKind::Classes, 7.0));
+        weights.push((StepKind::Classes, 4.0));
+    }
+    if options.class_matching {
+        weights.push((StepKind::ClassMatching, 8.0));
+    }
+    if options.mixins {
+        weights.push((StepKind::Mixins, 5.0));
     }
     if options.dnscache {
-        weights.push((StepKind::Dns, 3.0));
+        weights.push((StepKind::Dns, 2.0));
     }
     if options.hosts_file {
-        weights.push((StepKind::Hosts, 2.0));
+        weights.push((StepKind::Hosts, 1.0));
     }
     if options.jvm_args {
-        weights.push((StepKind::JvmArgs, 4.0));
+        weights.push((StepKind::JvmArgs, 3.0));
     }
     let total: f32 = weights.iter().map(|(_, weight)| *weight).sum();
     if total <= 0.0 {
@@ -1260,6 +1301,1457 @@ fn is_jdk_class(name: &str) -> bool {
     .iter()
     .any(|prefix| name.starts_with(prefix))
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    Verified,
+    Unverified,
+    Bad,
+    Unknown,
+}
+
+impl Trust {
+    fn acceptable(self) -> bool {
+        matches!(self, Self::Verified)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SourceStatus {
+    trust: Trust,
+    label: String,
+}
+
+struct SourceStatusCache {
+    statuses: HashMap<String, SourceStatus>,
+}
+
+impl SourceStatusCache {
+    fn new() -> Self {
+        Self {
+            statuses: HashMap::new(),
+        }
+    }
+
+    fn status(
+        &mut self,
+        verify_path: &Path,
+        is_mod: bool,
+        db: Option<&SignatureDb>,
+        online: &mut OnlineValidator,
+    ) -> SourceStatus {
+        let key = format!(
+            "{}:{}",
+            if is_mod { "mod" } else { "library" },
+            verify_path.to_string_lossy().to_ascii_lowercase()
+        );
+        if let Some(status) = self.statuses.get(&key) {
+            return status.clone();
+        }
+        let status = verify_source(verify_path, is_mod, db, online);
+        self.statuses.insert(key, status.clone());
+        status
+    }
+}
+
+fn verify_source(
+    verify_path: &Path,
+    is_mod: bool,
+    db: Option<&SignatureDb>,
+    online: &mut OnlineValidator,
+) -> SourceStatus {
+    let hashes = match hash_file_full(verify_path) {
+        Ok(hashes) => hashes,
+        Err(error) => {
+            return SourceStatus {
+                trust: Trust::Unknown,
+                label: format!("could not hash: {error}"),
+            };
+        }
+    };
+    let known_bad = db
+        .map(|db| db.known_hashes.contains(&hashes.sha256))
+        .unwrap_or(false);
+    if known_bad {
+        return SourceStatus {
+            trust: Trust::Bad,
+            label: "known malicious hash".to_owned(),
+        };
+    }
+    match online.validate(verify_path, &hashes.sha1, is_mod) {
+        OnlineStatus::Verified(repo) => SourceStatus {
+            trust: Trust::Verified,
+            label: format!("verified via {repo}"),
+        },
+        OnlineStatus::Unverified => SourceStatus {
+            trust: Trust::Unverified,
+            label: "unverified online".to_owned(),
+        },
+        OnlineStatus::Offline => SourceStatus {
+            trust: Trust::Unverified,
+            label: "unverified (online unavailable)".to_owned(),
+        },
+        OnlineStatus::Mismatch(repo) => SourceStatus {
+            trust: Trust::Bad,
+            label: format!("hash mismatch against {repo}"),
+        },
+        OnlineStatus::KnownBad => SourceStatus {
+            trust: Trust::Bad,
+            label: "known malicious hash".to_owned(),
+        },
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase()
+}
+
+fn source_path(code_source: &str) -> Option<PathBuf> {
+    let text = code_source.trim();
+    if text.is_empty() || text == "NONE" || text == "ERROR" {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix("jar:") {
+        let rest = rest.strip_prefix("file:").unwrap_or(rest);
+        let end = rest.find("!/")?;
+        return Some(PathBuf::from(decode_file_url(&rest[..end])));
+    }
+    let rest = text.strip_prefix("file:").unwrap_or(text);
+    Some(PathBuf::from(decode_file_url(rest)))
+}
+
+fn decode_file_url(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = &text[index + 1..index + 3];
+            if let Ok(value) = u8::from_str_radix(hex, 16) {
+                decoded.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    let mut out = String::from_utf8_lossy(&decoded).into_owned();
+    let trimmed = out.trim_start_matches('/');
+    if trimmed.len() != out.len() && trimmed.as_bytes().get(1).copied() == Some(b':') {
+        out = trimmed.to_owned();
+    }
+    out
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    path_key(left) == path_key(right)
+}
+
+fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .map(|extension| {
+            extension.eq_ignore_ascii_case("jar") || extension.eq_ignore_ascii_case("zip")
+        })
+        .unwrap_or(false)
+}
+
+fn read_jar_entry(path: &Path, entry: &str) -> Option<Vec<u8>> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut entry = archive.by_name(entry).ok()?;
+    let mut bytes = Vec::new();
+    entry.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn read_jar_text(path: &Path, entry: &str) -> Option<String> {
+    let bytes = read_jar_entry(path, entry)?;
+    String::from_utf8(bytes).ok()
+}
+
+fn read_archive_text<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+) -> Option<String> {
+    let mut entry = archive.by_name(name).ok()?;
+    let mut text = String::new();
+    entry.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+fn read_class_bytes(path: &Path, class_path: &str) -> Option<Vec<u8>> {
+    if path.is_dir() {
+        std::fs::read(path.join(class_path)).ok()
+    } else if is_archive(path) {
+        read_jar_entry(path, class_path)
+    } else {
+        None
+    }
+}
+
+fn jar_contains_entry(path: &Path, entry: &str) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return false;
+    };
+    let exists = archive.by_name(entry).is_ok();
+    drop(archive);
+    exists
+}
+
+fn is_minecraft_jar(path: &Path) -> bool {
+    is_archive(path)
+        && (jar_contains_entry(path, "net/minecraft/client/main/Main.class")
+            || jar_contains_entry(path, "net/minecraft/client/Minecraft.class")
+            || jar_contains_entry(path, "net/minecraft/class_310.class"))
+}
+
+fn remap_hint(capture: &ProvenanceCapture) -> Option<&'static str> {
+    let mut intermediary = false;
+    let mut named = false;
+    for class in &capture.classes {
+        if class.name.starts_with("net.minecraft.class_") {
+            intermediary = true;
+        }
+        if class.name == "net.minecraft.client.Minecraft" {
+            named = true;
+        }
+    }
+    if named {
+        Some("named")
+    } else if intermediary {
+        Some("intermediary")
+    } else {
+        None
+    }
+}
+
+fn collect_remapped_jars(dir: &Path, depth: usize, out: &mut Vec<(u8, PathBuf)>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_remapped_jars(&path, depth + 1, out);
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name.starts_with("client-") && name.ends_with(".jar") {
+            out.push((0, path));
+        }
+    }
+}
+
+fn find_vanilla_jar(capture: &ProvenanceCapture, process: &JavaProcess) -> Option<PathBuf> {
+    let hint = remap_hint(capture);
+    let mut candidates: Vec<(u8, PathBuf)> = Vec::new();
+    for source in &capture.sources {
+        let lower = source.path.to_string_lossy().to_ascii_lowercase();
+        let name = source
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if lower.contains("\\remappedjars\\") && name.starts_with("client-") {
+            let score = if hint.map(|hint| name.contains(hint)).unwrap_or(false) {
+                0
+            } else {
+                1
+            };
+            candidates.push((score, source.path.clone()));
+        }
+    }
+    for class in &capture.classes {
+        if class.name != "net.minecraft.client.main.Main"
+            && class.name != "net.minecraft.client.Minecraft"
+            && class.name != "net.minecraft.class_310"
+        {
+            continue;
+        }
+        let Some(path) = source_path(&class.code_source) else {
+            continue;
+        };
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("\\processedmods\\") {
+            continue;
+        }
+        if lower.contains("\\versions\\")
+            || lower.contains("\\remappedjars\\")
+            || lower.contains("\\minecraft\\versions\\")
+        {
+            candidates.push((0, path));
+        } else if lower.contains("\\libraries\\") && is_minecraft_jar(&path) {
+            candidates.push((1, path));
+        }
+    }
+    if let Some(cwd) = &process.cwd {
+        for root in [Some(cwd.clone()), cwd.parent().map(Path::to_path_buf)] {
+            let Some(root) = root else {
+                continue;
+            };
+            for folder in [".fabric", ".quilt"] {
+                let dir = root.join(folder).join("remappedJars");
+                collect_remapped_jars(&dir, 0, &mut candidates);
+            }
+        }
+    }
+    for path in classpath_entries(process) {
+        if !is_archive(&path) {
+            continue;
+        }
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        if lower.contains("\\versions\\") || lower.contains("\\remappedjars\\") {
+            candidates.push((1, path));
+        } else if is_minecraft_jar(&path) {
+            candidates.push((3, path));
+        }
+    }
+    let mut seen = HashSet::new();
+    candidates.retain(|(_, path)| seen.insert(path_key(path)));
+    candidates.sort_by_key(|(score, _)| *score);
+    for (_, path) in candidates {
+        if is_minecraft_jar(&path) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn vanilla_class_names(path: &Path) -> Option<HashSet<String>> {
+    let file = File::open(path).ok()?;
+    let archive = zip::ZipArchive::new(file).ok()?;
+    let mut names = HashSet::new();
+    for name in archive.file_names() {
+        if name.ends_with(".class")
+            && !name.starts_with("META-INF/versions/")
+            && !name.ends_with("module-info.class")
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    Some(names)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModIdentity {
+    id: String,
+    version: String,
+}
+
+fn mod_identity(path: &Path) -> Option<ModIdentity> {
+    if let Some(text) = read_jar_text(path, "fabric.mod.json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(id) = value.get("id").and_then(|id| id.as_str()) {
+                let version = value
+                    .get("version")
+                    .and_then(|version| version.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                return Some(ModIdentity {
+                    id: id.to_owned(),
+                    version,
+                });
+            }
+        }
+    }
+    if let Some(text) = read_jar_text(path, "quilt.mod.json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(loader) = value.get("quilt_loader") {
+                if let Some(id) = loader.get("id").and_then(|id| id.as_str()) {
+                    let version = loader
+                        .get("version")
+                        .and_then(|version| version.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    return Some(ModIdentity {
+                        id: id.to_owned(),
+                        version,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+struct OriginalCandidate {
+    identity: Option<ModIdentity>,
+    outer: PathBuf,
+    name: String,
+    nested: bool,
+}
+
+fn strip_quotes(value: &str) -> &str {
+    value.trim().trim_matches('"').trim_matches('\'')
+}
+
+fn forge_identity(text: &str) -> Option<ModIdentity> {
+    let mut id = None;
+    let mut version = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if id.is_none() {
+            if let Some(value) = line.strip_prefix("modId") {
+                if let Some(value) = value.strip_prefix('=') {
+                    id = Some(strip_quotes(value).to_owned());
+                }
+            }
+        }
+        if version.is_none() {
+            if let Some(value) = line.strip_prefix("version") {
+                if let Some(value) = value.strip_prefix('=') {
+                    version = Some(strip_quotes(value).to_owned());
+                }
+            }
+        }
+    }
+    id.map(|id| ModIdentity {
+        id,
+        version: version.unwrap_or_default(),
+    })
+}
+
+fn identity_from_jar_bytes(bytes: &[u8]) -> Option<ModIdentity> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).ok()?;
+    if let Some(text) = read_archive_text(&mut archive, "fabric.mod.json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(id) = value.get("id").and_then(|id| id.as_str()) {
+                let version = value
+                    .get("version")
+                    .and_then(|version| version.as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                return Some(ModIdentity {
+                    id: id.to_owned(),
+                    version,
+                });
+            }
+        }
+    }
+    if let Some(text) = read_archive_text(&mut archive, "quilt.mod.json") {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(loader) = value.get("quilt_loader") {
+                if let Some(id) = loader.get("id").and_then(|id| id.as_str()) {
+                    let version = loader
+                        .get("version")
+                        .and_then(|version| version.as_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    return Some(ModIdentity {
+                        id: id.to_owned(),
+                        version,
+                    });
+                }
+            }
+        }
+    }
+    for entry in ["META-INF/mods.toml", "META-INF/neoforge.mods.toml"] {
+        if let Some(text) = read_archive_text(&mut archive, entry) {
+            if let Some(identity) = forge_identity(&text) {
+                return Some(identity);
+            }
+        }
+    }
+    None
+}
+
+fn add_original_candidates(
+    outer: &Path,
+    identity: Option<ModIdentity>,
+    candidates: &mut Vec<OriginalCandidate>,
+) {
+    let name = outer
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    candidates.push(OriginalCandidate {
+        identity,
+        outer: outer.to_path_buf(),
+        name,
+        nested: false,
+    });
+    let Ok(file) = File::open(outer) else {
+        return;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return;
+    };
+    let names: Vec<String> = archive
+        .file_names()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("meta-inf/") && lower.ends_with(".jar")
+        })
+        .map(str::to_owned)
+        .collect();
+    for entry_name in names {
+        let Ok(mut entry) = archive.by_name(&entry_name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if entry.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        drop(entry);
+        let identity = identity_from_jar_bytes(&bytes);
+        let file_name = entry_name.rsplit('/').next().unwrap_or("");
+        let name = file_name
+            .strip_suffix(".jar")
+            .or_else(|| file_name.strip_suffix(".JAR"))
+            .unwrap_or(file_name)
+            .to_ascii_lowercase();
+        candidates.push(OriginalCandidate {
+            identity,
+            outer: outer.to_path_buf(),
+            name,
+            nested: true,
+        });
+    }
+}
+
+fn find_original_candidate<'a>(
+    candidates: &'a [OriginalCandidate],
+    identity: &ModIdentity,
+) -> Option<&'a OriginalCandidate> {
+    let exact: Vec<&OriginalCandidate> = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .identity
+                .as_ref()
+                .map(|candidate| {
+                    candidate.id == identity.id && candidate.version == identity.version
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    if let Some(candidate) = exact.iter().copied().find(|candidate| !candidate.nested) {
+        return Some(candidate);
+    }
+    if !exact.is_empty() {
+        let outer = &exact[0].outer;
+        if exact.iter().all(|candidate| same_path(&candidate.outer, outer)) {
+            return Some(exact[0]);
+        }
+    }
+    let by_id: Vec<&OriginalCandidate> = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate
+                .identity
+                .as_ref()
+                .map(|candidate| candidate.id == identity.id)
+                .unwrap_or(false)
+        })
+        .collect();
+    if let Some(candidate) = by_id.iter().copied().find(|candidate| !candidate.nested) {
+        return Some(candidate);
+    }
+    if !by_id.is_empty() {
+        let outer = &by_id[0].outer;
+        if by_id.iter().all(|candidate| same_path(&candidate.outer, outer)) {
+            return Some(by_id[0]);
+        }
+    }
+    None
+}
+
+fn find_original_by_name_candidate<'a>(
+    candidates: &'a [OriginalCandidate],
+    processed: &Path,
+) -> Option<&'a OriginalCandidate> {
+    let stem = processed
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if stem.is_empty() {
+        return None;
+    }
+    let matches: Vec<&OriginalCandidate> = candidates
+        .iter()
+        .filter(|candidate| {
+            !candidate.name.is_empty()
+                && (stem == candidate.name
+                    || stem.starts_with(&(candidate.name.clone() + "-"))
+                    || stem.starts_with(&(candidate.name.clone() + ".")))
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Some(matches[0]);
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    let longest = matches
+        .iter()
+        .map(|candidate| candidate.name.len())
+        .max()
+        .unwrap_or(0);
+    let longest: Vec<&OriginalCandidate> = matches
+        .iter()
+        .copied()
+        .filter(|candidate| candidate.name.len() == longest)
+        .collect();
+    if longest.len() == 1 {
+        return Some(longest[0]);
+    }
+    let outer = &longest[0].outer;
+    if longest.iter().all(|candidate| same_path(&candidate.outer, outer)) {
+        Some(longest[0])
+    } else {
+        None
+    }
+}
+
+fn is_processed_mod_source(path: &Path) -> bool {
+    let lower = path
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    lower.contains("\\processedmods\\")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceMode {
+    Originals,
+    Loaded,
+}
+
+#[derive(Clone, Debug)]
+struct SourceEntry {
+    path: PathBuf,
+    is_mod: bool,
+    verify: PathBuf,
+}
+
+struct SourceCatalog {
+    entries: Vec<SourceEntry>,
+    by_path: HashMap<String, usize>,
+    processed_origins: HashMap<String, PathBuf>,
+}
+
+impl SourceCatalog {
+    fn build(
+        process: &JavaProcess,
+        capture: &ProvenanceCapture,
+        vanilla: Option<&Path>,
+        mode: SourceMode,
+    ) -> Self {
+        let mut catalog = Self {
+            entries: Vec::new(),
+            by_path: HashMap::new(),
+            processed_origins: HashMap::new(),
+        };
+        let mut originals: Vec<(PathBuf, Option<ModIdentity>)> = Vec::new();
+        if let Some(mods) = find_mods_dir(process) {
+            let (jars, _) = collect_enabled_mod_jars(&mods);
+            for jar in jars {
+                if vanilla
+                    .map(|vanilla| same_path(vanilla, &jar))
+                    .unwrap_or(false)
+                    || !is_archive(&jar)
+                {
+                    continue;
+                }
+                let identity = mod_identity(&jar);
+                originals.push((jar, identity));
+            }
+        }
+        let mut candidates: Vec<OriginalCandidate> = Vec::new();
+        for (jar, identity) in &originals {
+            add_original_candidates(jar, identity.clone(), &mut candidates);
+        }
+        let mut processed: Vec<(PathBuf, Option<(PathBuf, bool)>)> = Vec::new();
+        for source in &capture.sources {
+            if !is_processed_mod_source(&source.path) || !is_archive(&source.path) {
+                continue;
+            }
+            let mapped = mod_identity(&source.path)
+                .and_then(|identity| {
+                    find_original_candidate(&candidates, &identity)
+                        .map(|candidate| (candidate.outer.clone(), candidate.nested))
+                })
+                .or_else(|| {
+                    find_original_by_name_candidate(&candidates, &source.path)
+                        .map(|candidate| (candidate.outer.clone(), candidate.nested))
+                });
+            processed.push((source.path.clone(), mapped));
+        }
+        let replaced_originals: HashSet<String> = processed
+            .iter()
+            .filter_map(|(_, mapped)| {
+                mapped
+                    .as_ref()
+                    .filter(|(_, nested)| !*nested)
+                    .map(|(outer, _)| path_key(outer))
+            })
+            .collect();
+        for (jar, _) in &originals {
+            if mode == SourceMode::Loaded && replaced_originals.contains(&path_key(jar)) {
+                continue;
+            }
+            catalog.add_entry(jar, true, jar, vanilla);
+        }
+        for (path, mapped) in &processed {
+            if let Some((original, _)) = mapped {
+                catalog
+                    .processed_origins
+                    .insert(path_key(path), original.clone());
+            }
+            if mode == SourceMode::Originals && mapped.is_some() {
+                continue;
+            }
+            let verify = mapped
+                .as_ref()
+                .map(|(outer, _)| outer.as_path())
+                .unwrap_or(path);
+            catalog.add_entry(path, true, verify, vanilla);
+        }
+        for source in &capture.sources {
+            if is_processed_mod_source(&source.path)
+                || is_own_agent(&source.path)
+                || !is_archive(&source.path)
+            {
+                continue;
+            }
+            if vanilla
+                .map(|vanilla| same_path(vanilla, &source.path))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let is_mod = is_mod_source(&source.path);
+            catalog.add_entry(&source.path, is_mod, &source.path, vanilla);
+        }
+        catalog
+    }
+
+    fn add_entry(
+        &mut self,
+        path: &Path,
+        is_mod: bool,
+        verify: &Path,
+        vanilla: Option<&Path>,
+    ) {
+        if vanilla
+            .map(|vanilla| same_path(vanilla, path))
+            .unwrap_or(false)
+            || !is_archive(path)
+        {
+            return;
+        }
+        let key = path_key(path);
+        if self.by_path.contains_key(&key) {
+            return;
+        }
+        let index = self.entries.len();
+        self.entries.push(SourceEntry {
+            path: path.to_path_buf(),
+            is_mod,
+            verify: verify.to_path_buf(),
+        });
+        self.by_path.insert(key, index);
+    }
+
+    fn status(
+        &self,
+        path: &Path,
+        cache: &mut SourceStatusCache,
+        db: Option<&SignatureDb>,
+        online: &mut OnlineValidator,
+    ) -> SourceStatus {
+        if let Some(index) = self.by_path.get(&path_key(path)) {
+            let entry = &self.entries[*index];
+            cache.status(&entry.verify, entry.is_mod, db, online)
+        } else {
+            cache.status(path, is_mod_source(path), db, online)
+        }
+    }
+
+    fn origin_for(&self, path: &Path) -> Option<PathBuf> {
+        self.processed_origins.get(&path_key(path)).cloned()
+    }
+}
+
+struct ClassIndex {
+    by_class: HashMap<String, Vec<usize>>,
+}
+
+impl ClassIndex {
+    fn build(catalog: &SourceCatalog) -> Self {
+        let mut index = Self {
+            by_class: HashMap::new(),
+        };
+        for (source_index, entry) in catalog.entries.iter().enumerate() {
+            let Ok(file) = File::open(&entry.path) else {
+                continue;
+            };
+            let Ok(archive) = zip::ZipArchive::new(file) else {
+                continue;
+            };
+            for name in archive.file_names() {
+                if name.ends_with(".class")
+                    && !name.starts_with("META-INF/versions/")
+                    && !name.ends_with("module-info.class")
+                {
+                    index
+                        .by_class
+                        .entry(name.to_owned())
+                        .or_default()
+                        .push(source_index);
+                }
+            }
+        }
+        index
+    }
+}
+
+fn scan_class_matching(
+    process: &JavaProcess,
+    loaded_sources: Option<&Result<ProvenanceCapture, String>>,
+    db: Option<&SignatureDb>,
+    findings: &mut Vec<Finding>,
+    online: &mut OnlineValidator,
+    mut progress: impl FnMut(f32),
+) {
+    let capture = match loaded_sources {
+        Some(Ok(capture)) => capture,
+        Some(Err(error)) => {
+            findings.push(Finding::new(
+                Category::ClassMatching,
+                Severity::Warn,
+                "Class matching unavailable",
+                format!("The classloader agent could not read loaded classes: {error}"),
+            ));
+            progress(1.0);
+            return;
+        }
+        None => {
+            progress(1.0);
+            return;
+        }
+    };
+    let Some(vanilla) = find_vanilla_jar(capture, process) else {
+        findings.push(Finding::new(
+            Category::ClassMatching,
+            Severity::Warn,
+            "Vanilla client jar not found",
+            "Class matching needs the Minecraft jar that the game loaded.",
+        ));
+        progress(1.0);
+        return;
+    };
+    let Some(vanilla_classes) = vanilla_class_names(&vanilla) else {
+        findings.push(Finding::new(
+            Category::ClassMatching,
+            Severity::Warn,
+            "Vanilla client jar could not be read",
+            vanilla.to_string_lossy(),
+        ));
+        progress(1.0);
+        return;
+    };
+    progress(0.08);
+    let catalog = SourceCatalog::build(process, capture, Some(&vanilla), SourceMode::Originals);
+    let index = ClassIndex::build(&catalog);
+    progress(0.16);
+    let mut cache = SourceStatusCache::new();
+    let mut vanilla_ok = 0usize;
+    let mut vanilla_replaced = 0usize;
+    let mut matched_verified = 0usize;
+    let mut matched_unverified = 0usize;
+    let mut unmatched = 0usize;
+    let mut altered = 0usize;
+    let mut skipped = 0usize;
+    let mut shown_vanilla = 0usize;
+    let mut shown_unverified = 0usize;
+    let mut shown_unmatched = 0usize;
+    let mut shown_altered = 0usize;
+    let total = capture.classes.len().max(1);
+
+    for (number, class) in capture.classes.iter().enumerate() {
+        let fraction = 0.16 + 0.84 * (number + 1) as f32 / total as f32;
+        if class.hidden
+            || class.synthetic
+            || class.anonymous
+            || class.proxy
+            || class.name.starts_with('[')
+            || is_jdk_class(&class.name)
+            || (class.code_source == "NONE" && class.name.contains("$Anonymous$"))
+        {
+            skipped += 1;
+            progress(fraction);
+            continue;
+        }
+        let class_path = format!("{}.class", class.name.replace('.', "/"));
+        let loaded_source = source_path(&class.code_source);
+        let origin = loaded_source
+            .as_ref()
+            .and_then(|path| catalog.origin_for(path));
+        if vanilla_classes.contains(&class_path) {
+            let from_vanilla = loaded_source
+                .as_ref()
+                .map(|path| same_path(path, &vanilla))
+                .unwrap_or(false);
+            if from_vanilla {
+                vanilla_ok += 1;
+                progress(fraction);
+                continue;
+            }
+            let source_bytes = loaded_source
+                .as_ref()
+                .and_then(|path| read_class_bytes(path, &class_path));
+            let vanilla_bytes = read_jar_entry(&vanilla, &class_path);
+            if source_bytes.is_some() && source_bytes == vanilla_bytes {
+                vanilla_ok += 1;
+            } else {
+                vanilla_replaced += 1;
+                if shown_vanilla < 500 {
+                    shown_vanilla += 1;
+                    let detail = format!(
+                        "{} · loader: {} · expected vanilla jar: {}",
+                        class.code_source,
+                        class.loader,
+                        vanilla.display()
+                    );
+                    findings.push(Finding::new(
+                        Category::ClassMatching,
+                        Severity::Critical,
+                        format!("Vanilla class replaced: {}", class.name),
+                        detail,
+                    ));
+                }
+            }
+            progress(fraction);
+            continue;
+        }
+
+        let matches = index.by_class.get(&class_path);
+        let mut accepted = false;
+        let mut saw_candidate = false;
+        let mut content_mismatch = false;
+        let mut bad = false;
+        let mut labels: Vec<String> = Vec::new();
+        let mut loaded_bytes_checked = false;
+        let mut loaded_bytes: Option<Vec<u8>> = None;
+        if let Some(matches) = matches {
+            for source_index in matches {
+                let entry = &catalog.entries[*source_index];
+                let status = catalog.status(&entry.path, &mut cache, db, online);
+                let family = loaded_source
+                    .as_ref()
+                    .map(|loaded| {
+                        same_path(loaded, &entry.path)
+                            || origin
+                                .as_ref()
+                                .map(|origin| same_path(origin, &entry.path))
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                let content_match = if family {
+                    true
+                } else {
+                    if !loaded_bytes_checked {
+                        loaded_bytes = loaded_source
+                            .as_ref()
+                            .and_then(|path| read_class_bytes(path, &class_path));
+                        loaded_bytes_checked = true;
+                    }
+                    match (&loaded_bytes, read_class_bytes(&entry.path, &class_path)) {
+                        (Some(loaded), Some(candidate)) => loaded == &candidate,
+                        _ => false,
+                    }
+                };
+                saw_candidate = true;
+                if !labels.iter().any(|label| label == &status.label) {
+                    labels.push(status.label.clone());
+                }
+                if status.trust == Trust::Bad {
+                    bad = true;
+                }
+                if status.trust.acceptable() && (family || content_match) {
+                    accepted = true;
+                }
+                if status.trust.acceptable() && !family && !content_match {
+                    content_mismatch = true;
+                }
+            }
+        }
+        if !accepted && !saw_candidate {
+            let status = if let Some(origin) = origin.as_ref() {
+                Some(catalog.status(origin, &mut cache, db, online))
+            } else if let Some(loaded) = loaded_source.as_ref() {
+                Some(catalog.status(loaded, &mut cache, db, online))
+            } else {
+                None
+            };
+            if let Some(status) = status.as_ref() {
+                if status.trust.acceptable() {
+                    accepted = true;
+                }
+                if !labels.iter().any(|label| label == &status.label) {
+                    labels.push(status.label.clone());
+                }
+                if status.trust == Trust::Bad {
+                    bad = true;
+                }
+            }
+        }
+        if accepted {
+            matched_verified += 1;
+        } else if saw_candidate || origin.is_some() {
+            if content_mismatch {
+                altered += 1;
+                if shown_altered < 500 {
+                    shown_altered += 1;
+                    findings.push(Finding::new(
+                        Category::ClassMatching,
+                        Severity::Critical,
+                        format!("Class does not match its verified source: {}", class.name),
+                        format!(
+                            "{} · loaded from: {}",
+                            labels.join(" · "),
+                            class.code_source
+                        ),
+                    ));
+                }
+            } else {
+                matched_unverified += 1;
+                if shown_unverified < 5000 {
+                    shown_unverified += 1;
+                    findings.push(Finding::new(
+                        Category::ClassMatching,
+                        if bad {
+                            Severity::Critical
+                        } else {
+                            Severity::Warn
+                        },
+                        format!("Class from unverified source: {}", class.name),
+                        format!(
+                            "{} · loaded from: {}",
+                            labels.join(" · "),
+                            class.code_source
+                        ),
+                    ));
+                }
+            }
+        } else if loaded_source
+            .as_ref()
+            .map(|path| is_archive(path) || is_mod_source(path))
+            .unwrap_or(false)
+        {
+            matched_unverified += 1;
+            if shown_unverified < 60 {
+                shown_unverified += 1;
+                findings.push(Finding::new(
+                    Category::ClassMatching,
+                    if bad {
+                        Severity::Critical
+                    } else {
+                        Severity::Warn
+                    },
+                    format!("Class from unverified source: {}", class.name),
+                    format!(
+                        "{} · loaded from: {}",
+                        if labels.is_empty() {
+                            "source not verified".to_owned()
+                        } else {
+                            labels.join(" · ")
+                        },
+                        class.code_source
+                    ),
+                ));
+            }
+        } else {
+            unmatched += 1;
+            if shown_unmatched < 500 {
+                shown_unmatched += 1;
+                findings.push(Finding::new(
+                    Category::ClassMatching,
+                    Severity::Critical,
+                    format!("Unmatched class: {}", class.name),
+                    format!("{} · loader: {}", class.code_source, class.loader),
+                ));
+            }
+        }
+        progress(fraction);
+    }
+
+    findings.push(Finding::new(
+        Category::ClassMatching,
+        Severity::Info,
+        "Class matching complete",
+        format!(
+            "{} loaded classes · {} vanilla · {} replaced · {} verified · {} unverified · {} modified · {} unmatched · {} skipped · {} sources",
+            capture.classes.len(),
+            vanilla_ok,
+            vanilla_replaced,
+            matched_verified,
+            matched_unverified,
+            altered,
+            unmatched,
+            skipped,
+            catalog.entries.len()
+        ),
+    ));
+    progress(1.0);
+}
+
+fn is_refmap_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".refmap.") || lower.ends_with(".refmap.json")
+}
+
+fn strip_json_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut in_string = false;
+    let mut escape = false;
+    let mut line_comment = false;
+    let mut block_comment = false;
+    while let Some(c) = chars.next() {
+        if line_comment {
+            if c == '\n' {
+                line_comment = false;
+                out.push('\n');
+            }
+            continue;
+        }
+        if block_comment {
+            if c == '*' && chars.peek() == Some(&'/') {
+                chars.next();
+                block_comment = false;
+            }
+            continue;
+        }
+        if in_string {
+            out.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            continue;
+        }
+        if c == '/' {
+            if chars.peek() == Some(&'/') {
+                chars.next();
+                line_comment = true;
+                continue;
+            }
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                block_comment = true;
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    strip_trailing_commas(&out)
+}
+
+fn strip_trailing_commas(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escape = false;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let c = chars[index];
+        if in_string {
+            out.push(c);
+            if escape {
+                escape = false;
+            } else if c == '\\' {
+                escape = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            index += 1;
+            continue;
+        }
+        if c == ',' {
+            let mut next = index + 1;
+            while next < chars.len() && chars[next].is_whitespace() {
+                next += 1;
+            }
+            if next < chars.len() && (chars[next] == '}' || chars[next] == ']') {
+                index += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        index += 1;
+    }
+    out
+}
+
+fn parse_mixin_json(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(text)
+        .ok()
+        .or_else(|| serde_json::from_str(&strip_json_comments(text)).ok())
+}
+
+fn add_mixin_config_name(configs: &mut HashSet<String>, name: &str) {
+    let name = name.trim().replace('\\', "/");
+    let name = name.trim_start_matches('/').to_owned();
+    if !name.is_empty() {
+        configs.insert(name);
+    }
+}
+
+fn collect_mod_mixin_configs(value: &serde_json::Value, configs: &mut HashSet<String>) {
+    if let Some(array) = value.get("mixins").and_then(|mixins| mixins.as_array()) {
+        for entry in array {
+            if let Some(name) = entry.as_str() {
+                add_mixin_config_name(configs, name);
+            } else if let Some(name) = entry.get("config").and_then(|name| name.as_str()) {
+                add_mixin_config_name(configs, name);
+            }
+        }
+    }
+    if let Some(loader) = value.get("quilt_loader") {
+        if let Some(array) = loader.get("mixins").and_then(|mixins| mixins.as_array()) {
+            for entry in array {
+                if let Some(name) = entry.as_str() {
+                    add_mixin_config_name(configs, name);
+                } else if let Some(name) = entry.get("config").and_then(|name| name.as_str()) {
+                    add_mixin_config_name(configs, name);
+                }
+            }
+        }
+    }
+}
+
+fn mixin_config_names(archive: &mut zip::ZipArchive<File>) -> Vec<String> {
+    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let mut configs: HashSet<String> = HashSet::new();
+    for name in &names {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".json")
+            && !lower.ends_with("fabric.mod.json")
+            && !lower.ends_with("quilt.mod.json")
+            && !is_refmap_name(name)
+            && lower
+                .rsplit('/')
+                .next()
+                .map(|file_name| file_name.contains("mixin"))
+                .unwrap_or(false)
+        {
+            configs.insert(name.clone());
+        }
+    }
+    for metadata in ["fabric.mod.json", "quilt.mod.json"] {
+        if let Some(name) = names
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(metadata))
+        {
+            if let Some(text) = read_archive_text(archive, name) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    collect_mod_mixin_configs(&value, &mut configs);
+                }
+            }
+        }
+    }
+    if let Some(name) = names
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case("META-INF/MANIFEST.MF"))
+    {
+        if let Some(text) = read_archive_text(archive, name) {
+            for line in text.lines() {
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.trim().eq_ignore_ascii_case("MixinConfigs") {
+                        for part in value.split(',') {
+                            add_mixin_config_name(&mut configs, part);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut out: Vec<String> = configs
+        .into_iter()
+        .filter(|name| !is_refmap_name(name))
+        .collect();
+    out.sort();
+    out
+}
+
+fn scan_mixins(
+    process: &JavaProcess,
+    loaded_sources: Option<&Result<ProvenanceCapture, String>>,
+    db: Option<&SignatureDb>,
+    findings: &mut Vec<Finding>,
+    online: &mut OnlineValidator,
+    mut progress: impl FnMut(f32),
+) {
+    let empty = ProvenanceCapture {
+        sources: Vec::new(),
+        classes: Vec::new(),
+    };
+    let capture = match loaded_sources {
+        Some(Ok(capture)) => capture,
+        Some(Err(error)) => {
+            findings.push(Finding::new(
+                Category::Mixins,
+                Severity::Warn,
+                "Mixin scan partially unavailable",
+                format!("The classloader agent could not read loaded sources: {error}"),
+            ));
+            &empty
+        }
+        None => &empty,
+    };
+    let vanilla = find_vanilla_jar(capture, process);
+    let catalog = SourceCatalog::build(process, capture, vanilla.as_deref(), SourceMode::Loaded);
+    progress(0.05);
+    let mut cache = SourceStatusCache::new();
+    let mut configs = 0usize;
+    let mut mixins = 0usize;
+    let mut verified = 0usize;
+    let mut unverified = 0usize;
+    let mut bad = 0usize;
+    let mut errors = 0usize;
+    let total = catalog.entries.len().max(1);
+
+    for (number, entry) in catalog.entries.iter().enumerate() {
+        let Ok(file) = File::open(&entry.path) else {
+            progress(0.05 + 0.9 * (number + 1) as f32 / total as f32);
+            continue;
+        };
+        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+            progress(0.05 + 0.9 * (number + 1) as f32 / total as f32);
+            continue;
+        };
+        let source_status = cache.status(&entry.verify, entry.is_mod, db, online);
+        let config_names = mixin_config_names(&mut archive);
+        for config_name in config_names {
+            if is_refmap_name(&config_name) {
+                continue;
+            }
+            configs += 1;
+            let text = match read_archive_text(&mut archive, &config_name) {
+                Some(text) => text,
+                None => {
+                    errors += 1;
+                    if !source_status.trust.acceptable() && errors <= 20 {
+                        findings.push(Finding::new(
+                            Category::Mixins,
+                            Severity::Warn,
+                            format!("Mixin config missing: {config_name}"),
+                            entry.path.to_string_lossy(),
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let value: serde_json::Value = match parse_mixin_json(&text) {
+                Some(value) => value,
+                None => {
+                    errors += 1;
+                    if !source_status.trust.acceptable() && errors <= 20 {
+                        findings.push(Finding::new(
+                            Category::Mixins,
+                            Severity::Warn,
+                            format!("Mixin config invalid: {config_name}"),
+                            entry.path.to_string_lossy(),
+                        ));
+                    }
+                    continue;
+                }
+            };
+            let package = value
+                .get("package")
+                .and_then(|package| package.as_str())
+                .unwrap_or("");
+            let mut entries: HashSet<String> = HashSet::new();
+            for key in ["mixins", "client", "server"] {
+                if let Some(array) = value.get(key).and_then(|array| array.as_array()) {
+                    for item in array {
+                        if let Some(item) = item.as_str() {
+                            entries.insert(item.to_owned());
+                        }
+                    }
+                }
+            }
+            if package.is_empty() && entries.is_empty() {
+                continue;
+            }
+            for mixin in entries {
+                let full = if mixin.contains('.') || package.is_empty() {
+                    mixin
+                } else {
+                    format!("{package}.{mixin}")
+                };
+                mixins += 1;
+                if source_status.trust.acceptable() {
+                    verified += 1;
+                } else if source_status.trust == Trust::Bad {
+                    bad += 1;
+                    findings.push(Finding::new(
+                        Category::Mixins,
+                        Severity::Critical,
+                        format!("Mixin from malicious source: {full}"),
+                        format!(
+                            "{config_name} · {} · {}",
+                            entry.path.display(),
+                            source_status.label
+                        ),
+                    ));
+                } else {
+                    unverified += 1;
+                    findings.push(Finding::new(
+                        Category::Mixins,
+                        Severity::Warn,
+                        format!("Unverified mixin: {full}"),
+                        format!(
+                            "{config_name} · {} · {}",
+                            entry.path.display(),
+                            source_status.label
+                        ),
+                    ));
+                }
+            }
+        }
+        progress(0.05 + 0.9 * (number + 1) as f32 / total as f32);
+    }
+    findings.push(Finding::new(
+        Category::Mixins,
+        Severity::Info,
+        "Mixin scan complete",
+        format!(
+            "{configs} config(s) · {mixins} mixin(s) · {verified} verified · {unverified} unverified · {bad} malicious · {errors} config error(s)"
+        ),
+    ));
+    progress(1.0);
+}
+
 
 fn is_known_native_module(path: &str) -> bool {
     let lower = path.to_ascii_lowercase().replace('/', "\\");

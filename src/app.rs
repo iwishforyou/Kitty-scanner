@@ -47,6 +47,8 @@ struct Checks {
     rwx: bool,
     hosts: bool,
     classes: bool,
+    class_matching: bool,
+    mixins: bool,
 }
 
 impl Default for Checks {
@@ -62,6 +64,8 @@ impl Default for Checks {
             rwx: true,
             hosts: true,
             classes: true,
+            class_matching: true,
+            mixins: true,
         }
     }
 }
@@ -79,6 +83,8 @@ impl Checks {
             self.rwx,
             self.hosts,
             self.classes,
+            self.class_matching,
+            self.mixins,
         ]
         .into_iter()
         .filter(|enabled| *enabled)
@@ -97,6 +103,8 @@ impl Checks {
             rwx_memory: self.rwx,
             hosts_file: self.hosts,
             class_provenance: self.classes,
+            class_matching: self.class_matching,
+            mixins: self.mixins,
         }
     }
 }
@@ -113,6 +121,8 @@ enum RowKind {
     Native,
     Rwx,
     Classes,
+    ClassMatching,
+    Mixins,
     Hosts,
 }
 
@@ -129,6 +139,8 @@ impl RowKind {
             Self::Native => "native",
             Self::Rwx => "rwx",
             Self::Classes => "classes",
+            Self::ClassMatching => "class-matching",
+            Self::Mixins => "mixins",
             Self::Hosts => "hosts",
         }
     }
@@ -145,6 +157,8 @@ impl RowKind {
             Self::Native => "Native code scanning",
             Self::Rwx => "RWX memory scanning",
             Self::Classes => "Class provenance scanning",
+            Self::ClassMatching => "Class matching",
+            Self::Mixins => "Mixin scanning",
             Self::Hosts => "Hosts file scanning",
         }
     }
@@ -168,6 +182,8 @@ impl RowKind {
             Self::Native => Some(checks.native),
             Self::Rwx => Some(checks.rwx),
             Self::Classes => Some(checks.classes),
+            Self::ClassMatching => Some(checks.class_matching),
+            Self::Mixins => Some(checks.mixins),
             Self::Hosts => Some(checks.hosts),
             Self::Hash => None,
         }
@@ -184,6 +200,8 @@ impl RowKind {
             Self::Native => checks.native = value,
             Self::Rwx => checks.rwx = value,
             Self::Classes => checks.classes = value,
+            Self::ClassMatching => checks.class_matching = value,
+            Self::Mixins => checks.mixins = value,
             Self::Hosts => checks.hosts = value,
             Self::Hash => {}
         }
@@ -342,21 +360,23 @@ impl KittyScannerApp {
             SOFT_TEXT,
         );
 
-        let mut rows = Vec::with_capacity(11);
+        let mut rows = Vec::with_capacity(13);
         let mut row_y = content.top() + 94.0;
-        push_row(&mut rows, RowKind::Javaw, &mut row_y, content, 44.0);
-        push_row(&mut rows, RowKind::Hash, &mut row_y, content, 44.0);
+        push_row(&mut rows, RowKind::Javaw, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Hash, &mut row_y, content, 36.0);
         if self.hash_open {
-            push_row(&mut rows, RowKind::Library, &mut row_y, content, 36.0);
-            push_row(&mut rows, RowKind::Mods, &mut row_y, content, 36.0);
+            push_row(&mut rows, RowKind::Library, &mut row_y, content, 30.0);
+            push_row(&mut rows, RowKind::Mods, &mut row_y, content, 30.0);
         }
-        push_row(&mut rows, RowKind::Dns, &mut row_y, content, 44.0);
-        push_row(&mut rows, RowKind::Jvm, &mut row_y, content, 44.0);
-        push_row(&mut rows, RowKind::Agents, &mut row_y, content, 44.0);
-        push_row(&mut rows, RowKind::Native, &mut row_y, content, 44.0);
-        push_row(&mut rows, RowKind::Rwx, &mut row_y, content, 44.0);
-        push_row(&mut rows, RowKind::Classes, &mut row_y, content, 44.0);
-        push_row(&mut rows, RowKind::Hosts, &mut row_y, content, 44.0);
+        push_row(&mut rows, RowKind::Dns, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Jvm, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Agents, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Native, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Rwx, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Classes, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::ClassMatching, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Mixins, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Hosts, &mut row_y, content, 36.0);
 
         let modal_open = self.modal_open();
         let interactive = !self.scanning() && !modal_open;
@@ -1201,7 +1221,7 @@ fn push_row(
             vec2(content.width(), height),
         ),
     });
-    *y += height + 4.0;
+    *y += height + 2.0;
 }
 
 fn shadowed_text(

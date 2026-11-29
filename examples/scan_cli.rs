@@ -1,4 +1,4 @@
-﻿#![allow(dead_code)]
+#![allow(dead_code)]
 
 #[path = "../src/scanner.rs"]
 mod scanner;
@@ -57,6 +57,8 @@ fn main() {
             rwx_memory: true,
             hosts_file: true,
             class_provenance: true,
+            class_matching: true,
+            mixins: true,
         },
         ctx,
         Arc::new(AtomicBool::new(false)),
@@ -96,4 +98,3 @@ fn main() {
         }
     }
 }
-
