@@ -19,11 +19,13 @@ The scanner is a desktop app built in Rust with egui. It scans JVM memory, check
 - Matches every loaded class against the vanilla client jar and every loaded mod/library
 - Compares class-file bytes for vanilla replacements and external source matches
 - Flags unknown classes and classes from unverified mods or libraries
+- Recursively scans JAR-in-JAR contents, including Fabric, Quilt, Forge, and NeoForge layouts
 - Flags every mixin whose source mod or library is not verified
+- Flags bytecode/classloader manipulation in unverified classes
 - Checks the Windows DNS resolver cache for known client domains
 - Checks the Windows hosts file for known client domains
 - Filters signature matches found in `logs/latest.log`
-- Exports flagged detections to a timestamped `.txt` report
+- Exports flagged detections to timestamped `.txt`, `.json`, or `.html` reports
 
 ## How it works
 
@@ -36,10 +38,11 @@ The scanner is a desktop app built in Rust with egui. It scans JVM memory, check
 7. It lists native modules, scans executable memory for manually mapped PE images, and checks for RWX memory regions.
 8. It checks class provenance for runtime-added JARs, hidden classes, classes without a code source, and classes loaded from directories.
 9. It maps every loaded class to its code source, compares vanilla-named classes against the loaded Minecraft jar, and compares other classes against every enabled mod and loaded library.
-10. It reads mixin configs from mods and libraries and flags every mixin entry whose source is not verified.
-11. It checks the DNS cache and hosts file.
-12. It verifies hashes online (if possible).
-13. All flagged detections are shown in the results window and can be exported.
+10. It recursively scans nested JARs and reads mixin configs from mods and libraries, flagging every mixin entry whose source is not verified.
+11. It flags classloader and bytecode-manipulation indicators in unverified classes, including dynamic class definition, hidden-class APIs, Unsafe use, instrumentation, retransformation, and dynamic agent loading.
+12. It checks the DNS cache and hosts file.
+13. It verifies hashes online (if possible).
+14. All flagged detections are shown in the results window and can be exported as TXT, JSON, or HTML.
 
 The scanner is read only. It does not modify minecraft files, mods, settings or anything else on your computer.
 
@@ -93,7 +96,7 @@ The prebuilt Java agent assets are in `assets/agent`. Their Java sources are in 
 4. Select the checks you want.
 5. Click **Scan**.
 6. Review the results overlay.
-7. Use **Export .txt** to save all flagged detections to your Downloads folder.
+7. Use **TXT**, **JSON**, or **HTML** to save all flagged detections to your Downloads folder.
 
 If more than one Java process is running, the app shows a process picker. The scan button stays locked until a Java process is found.
 
@@ -111,6 +114,8 @@ When online verification is enabled, the scanner sends file hashes only to Modri
 - Manually mapped PE detection only catches images with intact PE headers.
 - Class matching uses the class files from each loaded class's code source. The JDK does not expose currently transformed bytecode, so runtime mixin transformations are audited through the mixin scan instead.
 - Class and mixin verification is strict: offline checks, unknown hashes, and mods/libraries missing from Modrinth or the checked Maven repositories are reported.
+- Bytecode heuristics only report dangerous API use when the containing class comes from an unverified source, which keeps verified libraries from being flagged for normal reflection or instrumentation use.
+- Nested JAR scanning is depth-limited to avoid pathological archives.
 - DNS cache results depend on whether Windows allows the cache to be read.
 - The scanner needs administrator access to inspect protected processes and the DNS cache.
 

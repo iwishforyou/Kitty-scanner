@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke,
 };
+use serde_json::json;
 
 use crate::avatar::Avatar;
 use crate::background::CatBackground;
@@ -49,6 +50,7 @@ struct Checks {
     classes: bool,
     class_matching: bool,
     mixins: bool,
+    bytecode: bool,
 }
 
 impl Default for Checks {
@@ -66,6 +68,7 @@ impl Default for Checks {
             classes: true,
             class_matching: true,
             mixins: true,
+            bytecode: true,
         }
     }
 }
@@ -85,6 +88,7 @@ impl Checks {
             self.classes,
             self.class_matching,
             self.mixins,
+            self.bytecode,
         ]
         .into_iter()
         .filter(|enabled| *enabled)
@@ -105,6 +109,7 @@ impl Checks {
             class_provenance: self.classes,
             class_matching: self.class_matching,
             mixins: self.mixins,
+            bytecode_heuristics: self.bytecode,
         }
     }
 }
@@ -123,6 +128,7 @@ enum RowKind {
     Classes,
     ClassMatching,
     Mixins,
+    Bytecode,
     Hosts,
 }
 
@@ -141,6 +147,7 @@ impl RowKind {
             Self::Classes => "classes",
             Self::ClassMatching => "class-matching",
             Self::Mixins => "mixins",
+            Self::Bytecode => "bytecode",
             Self::Hosts => "hosts",
         }
     }
@@ -159,6 +166,7 @@ impl RowKind {
             Self::Classes => "Class provenance scanning",
             Self::ClassMatching => "Class matching",
             Self::Mixins => "Mixin scanning",
+            Self::Bytecode => "Bytecode heuristics",
             Self::Hosts => "Hosts file scanning",
         }
     }
@@ -184,6 +192,7 @@ impl RowKind {
             Self::Classes => Some(checks.classes),
             Self::ClassMatching => Some(checks.class_matching),
             Self::Mixins => Some(checks.mixins),
+            Self::Bytecode => Some(checks.bytecode),
             Self::Hosts => Some(checks.hosts),
             Self::Hash => None,
         }
@@ -202,8 +211,34 @@ impl RowKind {
             Self::Classes => checks.classes = value,
             Self::ClassMatching => checks.class_matching = value,
             Self::Mixins => checks.mixins = value,
+            Self::Bytecode => checks.bytecode = value,
             Self::Hosts => checks.hosts = value,
             Self::Hash => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExportFormat {
+    Txt,
+    Json,
+    Html,
+}
+
+impl ExportFormat {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Txt => "TXT",
+            Self::Json => "JSON",
+            Self::Html => "HTML",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Txt => "txt",
+            Self::Json => "json",
+            Self::Html => "html",
         }
     }
 }
@@ -313,8 +348,8 @@ impl KittyScannerApp {
         self.next_process_poll = 0.0;
     }
 
-    fn export_report(&mut self, report: &ScanReport) {
-        match write_detections(report) {
+    fn export_report(&mut self, report: &ScanReport, format: ExportFormat) {
+        match write_detections(report, format) {
             Ok(path) => {
                 self.export_status = Some(format!("Saved to {}", path.display()));
             }
@@ -360,7 +395,7 @@ impl KittyScannerApp {
             SOFT_TEXT,
         );
 
-        let mut rows = Vec::with_capacity(13);
+        let mut rows = Vec::with_capacity(14);
         let mut row_y = content.top() + 94.0;
         push_row(&mut rows, RowKind::Javaw, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::Hash, &mut row_y, content, 36.0);
@@ -376,6 +411,7 @@ impl KittyScannerApp {
         push_row(&mut rows, RowKind::Classes, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::ClassMatching, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::Mixins, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Bytecode, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::Hosts, &mut row_y, content, 36.0);
 
         let modal_open = self.modal_open();
@@ -926,48 +962,55 @@ impl KittyScannerApp {
             rect.bottom() - 44.0,
             Color32::from_rgba_unmultiplied(255, 244, 230, 12),
         );
-        let export_rect = Rect::from_min_size(
-            pos2(rect.left() + 30.0, rect.bottom() - 33.0),
-            vec2(102.0, 24.0),
-        );
-        let export_response = ui
-            .interact(
+        let export_y = rect.bottom() - 33.0;
+        let mut export_x = rect.left() + 30.0;
+        for format in [ExportFormat::Txt, ExportFormat::Json, ExportFormat::Html] {
+            let export_rect = Rect::from_min_size(pos2(export_x, export_y), vec2(74.0, 24.0));
+            let export_response = ui
+                .interact(
+                    export_rect,
+                    ui.scope_id().with(("report-export", format.label())),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let export_hover = export_response.hovered();
+            painter.rect_filled(
                 export_rect,
-                ui.scope_id().with("report-export"),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let export_hover = export_response.hovered();
-        painter.rect_filled(
-            export_rect,
-            8.0,
-            Color32::from_rgba_unmultiplied(255, 244, 230, if export_hover { 24 } else { 10 }),
-        );
-        painter.rect_stroke(
-            export_rect,
-            8.0,
-            Stroke::new(
-                0.8,
-                paint::with_alpha(ACCENT, if export_hover { 95 } else { 55 }),
-            ),
-            egui::StrokeKind::Inside,
-        );
-        painter.text(
-            export_rect.center(),
-            Align2::CENTER_CENTER,
-            "Export .txt",
-            theme::body(10.8),
-            if export_hover { TEXT } else { SOFT_TEXT },
-        );
-        if export_response.clicked() {
-            self.export_report(&report);
-            ui.ctx().request_repaint();
+                8.0,
+                Color32::from_rgba_unmultiplied(
+                    255,
+                    244,
+                    230,
+                    if export_hover { 24 } else { 10 },
+                ),
+            );
+            painter.rect_stroke(
+                export_rect,
+                8.0,
+                Stroke::new(
+                    0.8,
+                    paint::with_alpha(ACCENT, if export_hover { 95 } else { 55 }),
+                ),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                export_rect.center(),
+                Align2::CENTER_CENTER,
+                format.label(),
+                theme::body(10.8),
+                if export_hover { TEXT } else { SOFT_TEXT },
+            );
+            if export_response.clicked() {
+                self.export_report(&report, format);
+                ui.ctx().request_repaint();
+            }
+            export_x += 80.0;
         }
         if let Some(status) = &self.export_status {
             painter.text(
-                pos2(export_rect.right() + 12.0, export_rect.center().y),
+                pos2(export_x + 4.0, export_y + 12.0),
                 Align2::LEFT_CENTER,
-                truncate_text(status, 88),
+                truncate_text(status, 64),
                 theme::body(10.0),
                 TEXT_DIM,
             );
@@ -1242,7 +1285,7 @@ fn shadowed_text(
     painter.text(pos, align, text, font, color);
 }
 
-fn write_detections(report: &ScanReport) -> Result<PathBuf, String> {
+fn write_detections(report: &ScanReport, format: ExportFormat) -> Result<PathBuf, String> {
     let detections: Vec<&Finding> = report
         .findings
         .iter()
@@ -1250,13 +1293,25 @@ fn write_detections(report: &ScanReport) -> Result<PathBuf, String> {
         .collect();
     let stamp = utc_timestamp();
     let dir = export_dir();
-    let mut path = dir.join(format!("KittyScanner-detections-{stamp}.txt"));
+    let extension = format.extension();
+    let mut path = dir.join(format!("KittyScanner-detections-{stamp}.{extension}"));
     let mut suffix = 2u32;
     while path.exists() {
-        path = dir.join(format!("KittyScanner-detections-{stamp}-{suffix}.txt"));
+        path = dir.join(format!(
+            "KittyScanner-detections-{stamp}-{suffix}.{extension}"
+        ));
         suffix += 1;
     }
+    let text = match format {
+        ExportFormat::Txt => detections_text(report, &detections, &stamp),
+        ExportFormat::Json => detections_json(report, &detections, &stamp)?,
+        ExportFormat::Html => detections_html(report, &detections, &stamp),
+    };
+    std::fs::write(&path, text).map_err(|error| error.to_string())?;
+    Ok(path)
+}
 
+fn detections_text(report: &ScanReport, detections: &[&Finding], stamp: &str) -> String {
     let mut text = String::new();
     text.push_str("Kitty Scanner detections\n");
     text.push_str(&format!(
@@ -1265,9 +1320,95 @@ fn write_detections(report: &ScanReport) -> Result<PathBuf, String> {
     ));
     text.push_str(&format!("Exported: {} UTC\n", stamp.replace('_', " ")));
     text.push_str(&format!("Detections: {}\n\n", detections.len()));
-
     if detections.is_empty() {
         text.push_str("No detections found.\n");
+        return text;
+    }
+    for category in report.categories() {
+        let mut items: Vec<&Finding> = detections
+            .iter()
+            .copied()
+            .filter(|finding| finding.category == category)
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
+        text.push_str(&format!("== {} ==\n", category.title()));
+        for finding in items {
+            text.push_str(&format!(
+                "[{}] {}\n",
+                severity_name(finding.severity),
+                finding.title
+            ));
+            if !finding.detail.is_empty() {
+                text.push_str(&format!("    {}\n", finding.detail));
+            }
+        }
+        text.push('\n');
+    }
+    text
+}
+
+fn detections_json(
+    report: &ScanReport,
+    detections: &[&Finding],
+    stamp: &str,
+) -> Result<String, String> {
+    let categories: Vec<serde_json::Value> = report
+        .categories()
+        .into_iter()
+        .filter_map(|category| {
+            let mut items: Vec<&Finding> = detections
+                .iter()
+                .copied()
+                .filter(|finding| finding.category == category)
+                .collect();
+            if items.is_empty() {
+                return None;
+            }
+            items.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
+            Some(json!({
+                "name": category.title(),
+                "findings": items
+                    .iter()
+                    .map(|finding| json!({
+                        "severity": severity_name(finding.severity),
+                        "title": finding.title,
+                        "detail": finding.detail,
+                    }))
+                    .collect::<Vec<serde_json::Value>>(),
+            }))
+        })
+        .collect();
+    let value = json!({
+        "scanner": "Kitty Scanner",
+        "process": {
+            "label": report.process_label,
+            "pid": report.process_pid,
+        },
+        "exported_utc": stamp.replace('_', " "),
+        "duration_seconds": report.duration.as_secs_f64(),
+        "detections": detections.len(),
+        "categories": categories,
+    });
+    serde_json::to_string_pretty(&value).map_err(|error| error.to_string())
+}
+
+fn detections_html(report: &ScanReport, detections: &[&Finding], stamp: &str) -> String {
+    let mut html = String::new();
+    html.push_str("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Kitty Scanner detections</title><style>");
+    html.push_str(":root{color-scheme:dark}body{margin:0;background:#171310;color:#e8dfd3;font-family:'Segoe UI',sans-serif}main{max-width:980px;margin:0 auto;padding:40px 24px 64px}h1{margin:0 0 8px;font-size:30px}h2{margin:34px 0 12px;font-size:20px;color:#f4c170}h3{margin:0 0 6px;font-size:15px}.meta{color:#a89f96;line-height:1.7}.category{border-top:1px solid #3a312a;padding-top:6px}.finding{background:#211b17;border:1px solid #3a312a;border-left:4px solid #f4c170;border-radius:10px;padding:14px 16px;margin:10px 0}.finding.critical{border-left-color:#f68476}.finding.warning{border-left-color:#f4c170}.finding .detail{color:#b8afa6;line-height:1.6;white-space:pre-wrap;word-break:break-word}.empty{color:#a89f96}.footer{margin-top:40px;color:#746c65;font-size:12px}</style></head><body><main>");
+    html.push_str("<h1>Kitty Scanner detections</h1>");
+    html.push_str(&format!(
+        "<p class=\"meta\">Process: {} (PID {})<br>Exported: {} UTC<br>Detections: {}</p>",
+        html_escape(&report.process_label),
+        report.process_pid,
+        html_escape(&stamp.replace('_', " ")),
+        detections.len()
+    ));
+    if detections.is_empty() {
+        html.push_str("<p class=\"empty\">No detections found.</p>");
     } else {
         for category in report.categories() {
             let mut items: Vec<&Finding> = detections
@@ -1279,23 +1420,39 @@ fn write_detections(report: &ScanReport) -> Result<PathBuf, String> {
                 continue;
             }
             items.sort_by_key(|finding| std::cmp::Reverse(finding.severity));
-            text.push_str(&format!("== {} ==\n", category.title()));
+            html.push_str(&format!(
+                "<section class=\"category\"><h2>{}</h2>",
+                html_escape(category.title())
+            ));
             for finding in items {
-                text.push_str(&format!(
-                    "[{}] {}\n",
-                    severity_name(finding.severity),
-                    finding.title
+                let severity = severity_name(finding.severity).to_ascii_lowercase();
+                html.push_str(&format!(
+                    "<article class=\"finding {}\"><h3>{}</h3>",
+                    severity,
+                    html_escape(&finding.title)
                 ));
                 if !finding.detail.is_empty() {
-                    text.push_str(&format!("    {}\n", finding.detail));
+                    html.push_str(&format!(
+                        "<div class=\"detail\">{}</div>",
+                        html_escape(&finding.detail)
+                    ));
                 }
+                html.push_str("</article>");
             }
-            text.push('\n');
+            html.push_str("</section>");
         }
     }
+    html.push_str("<p class=\"footer\">Generated locally by Kitty Scanner.</p></main></body></html>");
+    html
+}
 
-    std::fs::write(&path, text).map_err(|error| error.to_string())?;
-    Ok(path)
+fn html_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn severity_name(severity: Severity) -> &'static str {
@@ -1407,6 +1564,46 @@ fn modal_close(ui: &egui::Ui, painter: &egui::Painter, center: egui::Pos2) -> bo
         stroke,
     );
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scanner::{Category, Finding, ScanReport, Severity};
+
+    fn sample_report() -> ScanReport {
+        ScanReport {
+            process_label: "Minecraft test".to_owned(),
+            process_pid: 1234,
+            duration: Duration::from_secs(2),
+            findings: vec![Finding {
+                category: Category::Bytecode,
+                severity: Severity::Warn,
+                title: "<script>alert(1)</script>".to_owned(),
+                detail: "unsafe & unusual".to_owned(),
+            }],
+        }
+    }
+
+    #[test]
+    fn json_export_is_valid() {
+        let report = sample_report();
+        let findings: Vec<&Finding> = report.findings.iter().collect();
+        let text = detections_json(&report, &findings, "2026-11-29_12-00-00").expect("json");
+        let value: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(value["detections"], 1);
+        assert_eq!(value["categories"][0]["findings"][0]["severity"], "Warning");
+    }
+
+    #[test]
+    fn html_export_escapes_content() {
+        let report = sample_report();
+        let findings: Vec<&Finding> = report.findings.iter().collect();
+        let text = detections_html(&report, &findings, "2026-11-29_12-00-00");
+        assert!(text.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(text.contains("unsafe &amp; unusual"));
+        assert!(!text.contains("<script>alert(1)</script>"));
+    }
 }
 
 

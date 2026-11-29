@@ -19,7 +19,7 @@ fn main() {
     let processes = list_java_processes().expect("process list");
     for process in &processes {
         println!(
-            "PID {} Â· {} Â· {:?} Â· {:?}",
+            "PID {} Ã‚Â· {} Ã‚Â· {:?} Ã‚Â· {:?}",
             process.pid,
             process.short_label(),
             process.cwd,
@@ -59,6 +59,7 @@ fn main() {
             class_provenance: true,
             class_matching: true,
             mixins: true,
+            bytecode_heuristics: true,
         },
         ctx,
         Arc::new(AtomicBool::new(false)),
@@ -72,7 +73,7 @@ fn main() {
             }
             ScanEvent::Done(report) => {
                 println!(
-                    "\nDONE in {:.1}s Â· {} issues Â· {} total findings\n",
+                    "\nDONE in {:.1}s Ã‚Â· {} issues Ã‚Â· {} total findings\n",
                     report.duration.as_secs_f32(),
                     report.issues(),
                     report.findings.len()
@@ -88,7 +89,7 @@ fn main() {
                     println!("== {category} ==");
                     for finding in findings.into_iter().take(40) {
                         println!(
-                            "  [{:?}] {} â€” {}",
+                            "  [{:?}] {} Ã¢â‚¬â€ {}",
                             finding.severity, finding.title, finding.detail
                         );
                     }
