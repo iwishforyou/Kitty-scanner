@@ -22,6 +22,9 @@ The scanner is a desktop app built in Rust with egui. It scans JVM memory, check
 - Recursively scans JAR-in-JAR contents, including Fabric, Quilt, Forge, and NeoForge layouts
 - Flags every mixin whose source mod or library is not verified
 - Flags bytecode/classloader manipulation in unverified classes
+- Samples runtime Java stacks and attributes unverified frames in game, render, and network paths
+- Captures final bytecode hashes for classes loaded during the sampling window
+- Checks JIT code-cache-aware native integrity, unbacked executable memory, and patched module entry points
 - Checks the Windows DNS resolver cache for known client domains
 - Checks the Windows hosts file for known client domains
 - Filters signature matches found in `logs/latest.log`
@@ -40,9 +43,11 @@ The scanner is a desktop app built in Rust with egui. It scans JVM memory, check
 9. It maps every loaded class to its code source, compares vanilla-named classes against the loaded Minecraft jar, and compares other classes against every enabled mod and loaded library.
 10. It recursively scans nested JARs and reads mixin configs from mods and libraries, flagging every mixin entry whose source is not verified.
 11. It flags classloader and bytecode-manipulation indicators in unverified classes, including dynamic class definition, hidden-class APIs, Unsafe use, instrumentation, retransformation, and dynamic agent loading.
-12. It checks the DNS cache and hosts file.
-13. It verifies hashes online (if possible).
-14. All flagged detections are shown in the results window and can be exported as TXT, JSON, or HTML.
+12. It samples runtime Java stacks, attributes unverified frames in game/render/network paths, and records final bytecode hashes for classes loaded during the sampling window.
+13. It maps JVM JIT code-cache ranges, excludes them from RWX and unbacked-memory findings, and flags patched module entry points or executable memory outside known modules and the JIT cache.
+14. It checks the DNS cache and hosts file.
+15. It verifies hashes online (if possible).
+16. All flagged detections are shown in the results window and can be exported as TXT, JSON, or HTML.
 
 The scanner is read only. It does not modify minecraft files, mods, settings or anything else on your computer.
 
@@ -71,7 +76,8 @@ Expected formats:
 - Windows 10 or Windows 11
 - Administrator access (the app requests UAC elevation on launch)
 - Rust toolchain
-- A JDK with the attach API for loaded library provenance
+- A JDK with the attach API for loaded library provenance and runtime sampling
+- Optional `jcmd` from a JDK for JIT code-cache bounds
 - Internet access for Modrinth/Maven/Mojang verification (this is only optional, offline scans will still work)
 
 ## Build
@@ -115,6 +121,9 @@ When online verification is enabled, the scanner sends file hashes only to Modri
 - Class matching uses the class files from each loaded class's code source. The JDK does not expose currently transformed bytecode, so runtime mixin transformations are audited through the mixin scan instead.
 - Class and mixin verification is strict: offline checks, unknown hashes, and mods/libraries missing from Modrinth or the checked Maven repositories are reported.
 - Bytecode heuristics only report dangerous API use when the containing class comes from an unverified source, which keeps verified libraries from being flagged for normal reflection or instrumentation use.
+- Runtime attribution covers a short sampling window; short-lived or idle cheat threads may not be observed.
+- Final bytecode capture covers classes loaded or transformed during that sampling window. Classes already loaded before the agent attaches are attributed through their code source.
+- JIT code-cache exclusion requires `jcmd`; without it, unbacked executable detection is skipped to avoid flagging JIT pages.
 - Nested JAR scanning is depth-limited to avoid pathological archives.
 - DNS cache results depend on whether Windows allows the cache to be read.
 - The scanner needs administrator access to inspect protected processes and the DNS cache.

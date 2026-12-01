@@ -184,6 +184,7 @@ pub struct ScanOptions {
     pub class_matching: bool,
     pub mixins: bool,
     pub bytecode_heuristics: bool,
+    pub runtime_attribution: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -197,6 +198,7 @@ pub enum Category {
     ClassMatching,
     Mixins,
     Bytecode,
+    Runtime,
     Dns,
     Hosts,
     Mods,
@@ -215,6 +217,7 @@ impl Category {
             Self::ClassMatching => "Class matching",
             Self::Mixins => "Mixins",
             Self::Bytecode => "Bytecode heuristics",
+            Self::Runtime => "Runtime attribution",
             Self::Dns => "DNS cache",
             Self::Hosts => "Hosts file",
             Self::Mods => "Mods",
@@ -233,10 +236,11 @@ impl Category {
             Self::ClassMatching => 6,
             Self::Mixins => 7,
             Self::Bytecode => 8,
-            Self::Dns => 9,
-            Self::Hosts => 10,
-            Self::Mods => 11,
-            Self::Libraries => 12,
+            Self::Runtime => 9,
+            Self::Dns => 10,
+            Self::Hosts => 11,
+            Self::Mods => 12,
+            Self::Libraries => 13,
         }
     }
 }
@@ -383,8 +387,9 @@ fn run_scan(
         || options.class_matching
         || options.mixins
         || options.bytecode_heuristics
+        || options.runtime_attribution
     {
-        Some(capture_loaded_sources(process))
+        Some(capture_loaded_sources(process, options.runtime_attribution))
     } else {
         None
     };
@@ -505,6 +510,16 @@ fn run_scan(
                     |fraction| reporter.progress(fraction),
                 );
             }
+            StepKind::Runtime => {
+                scan_runtime_attribution(
+                    process,
+                    loaded_sources.as_ref(),
+                    db.as_ref(),
+                    &mut findings,
+                    &mut online,
+                    |fraction| reporter.progress(fraction),
+                );
+            }
         }
         reporter.end_step(index);
     }
@@ -533,6 +548,7 @@ enum StepKind {
     ClassMatching,
     Mixins,
     Bytecode,
+    Runtime,
 }
 
 fn plan_steps(options: ScanOptions) -> Vec<(StepKind, f32)> {
@@ -566,6 +582,9 @@ fn plan_steps(options: ScanOptions) -> Vec<(StepKind, f32)> {
     }
     if options.bytecode_heuristics {
         weights.push((StepKind::Bytecode, 5.0));
+    }
+    if options.runtime_attribution {
+        weights.push((StepKind::Runtime, 7.0));
     }
     if options.dnscache {
         weights.push((StepKind::Dns, 2.0));
@@ -1010,15 +1029,71 @@ fn report_native_scan(result: NativeScan, findings: &mut Vec<Finding>) {
         ));
     }
 
+    for patch in &result.module_patches {
+        if is_known_native_module(&patch.path) {
+            continue;
+        }
+        let memory = patch
+            .memory_head
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let disk = patch
+            .disk_head
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        findings.push(Finding::new(
+            Category::Native,
+            Severity::Critical,
+            format!("Native module entry point patched: {}", patch.name),
+            format!(
+                "{} · base 0x{:X} · entry 0x{:X} · memory [{}] · disk [{}]",
+                patch.path, patch.base, patch.entry, memory, disk
+            ),
+        ));
+    }
+
+    for region in &result.unbacked_executable {
+        findings.push(Finding::new(
+            Category::Native,
+            Severity::Critical,
+            "Unbacked executable memory detected",
+            format!(
+                "Base 0x{:X} · {} bytes · protection 0x{:X} · outside modules and JIT code cache",
+                region.base, region.size, region.protection
+            ),
+        ));
+    }
+
+    if !result.jit_ranges.is_empty() {
+        let bytes: usize = result.jit_ranges.iter().map(|range| range.size).sum();
+        findings.push(Finding::new(
+            Category::Native,
+            Severity::Info,
+            "JIT code cache mapped",
+            format!(
+                "{} code-cache range(s) · {:.1} MB · excluded from unbacked executable detection",
+                result.jit_ranges.len(),
+                bytes as f64 / (1024.0 * 1024.0)
+            ),
+        ));
+    }
+
     findings.push(Finding::new(
         Category::Native,
         Severity::Info,
         "Native code scanned",
         format!(
-            "{} native module(s) inspected · {} unknown · {} manually mapped image(s)",
+            "{} native module(s) inspected · {} unknown · {} manually mapped image(s) · {} patched entry point(s) · {} unbacked executable region(s) · {} JIT code-cache range(s)",
             result.modules.len(),
             unknown,
-            result.manual_images.len()
+            result.manual_images.len(),
+            result.module_patches.len(),
+            result.unbacked_executable.len(),
+            result.jit_ranges.len()
         ),
     ));
 }
@@ -1077,9 +1152,10 @@ fn scan_rwx_memory(
         Severity::Info,
         "RWX memory scanned",
         format!(
-            "{} writable-executable region(s) · {:.1} MB",
+            "{} writable-executable region(s) · {:.1} MB · {} JIT code-cache range(s) excluded",
             result.rwx_regions.len(),
-            bytes as f64 / (1024.0 * 1024.0)
+            bytes as f64 / (1024.0 * 1024.0),
+            result.jit_ranges.len()
         ),
     ));
 }
@@ -2748,6 +2824,290 @@ fn scan_bytecode_heuristics(
     progress(1.0);
 }
 
+fn runtime_thread_role(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("render") {
+        "render"
+    } else if lower.contains("netty") || lower.contains("io") {
+        "network"
+    } else if lower.contains("server") {
+        "server"
+    } else if lower.contains("main") || lower.contains("client") {
+        "game"
+    } else if lower.contains("worker") || lower.contains("pool") || lower.contains("forkjoin") {
+        "worker"
+    } else {
+        "other"
+    }
+}
+
+fn runtime_method_role(method: &str) -> Option<&'static str> {
+    let lower = method.to_ascii_lowercase();
+    if lower.contains("attack") {
+        Some("attack")
+    } else if lower.contains("interact") || lower.contains("useitem") || lower.contains("use_item") {
+        Some("interaction")
+    } else if lower.contains("sendpacket") || lower.contains("packet") {
+        Some("network")
+    } else if lower.contains("render") || lower.contains("draw") {
+        Some("render")
+    } else if lower.contains("input") || lower.contains("keypressed") || lower.contains("mouse") {
+        Some("input")
+    } else if lower.contains("tick") || lower.contains("update") {
+        Some("tick")
+    } else {
+        None
+    }
+}
+
+fn generated_class_name(name: &str) -> bool {
+    name.contains("$Lambda$")
+        || name.contains("$Proxy")
+        || name.starts_with("com.sun.proxy.")
+        || name.starts_with("jdk.proxy")
+}
+
+fn short_class_name(name: &str) -> &str {
+    name.rsplit('.').next().unwrap_or(name)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn class_source_hash(class: &crate::provenance::LoadedClass) -> Option<(String, u64)> {
+    let class_path = format!("{}.class", class.name.replace('.', "/"));
+    let bytes = read_loaded_class_bytes(&class.code_source, &class_path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let digest = hasher.finalize();
+    Some((hex_bytes(digest.as_slice()), bytes.len() as u64))
+}
+
+fn scan_runtime_attribution(
+    process: &JavaProcess,
+    loaded_sources: Option<&Result<ProvenanceCapture, String>>,
+    db: Option<&SignatureDb>,
+    findings: &mut Vec<Finding>,
+    online: &mut OnlineValidator,
+    mut progress: impl FnMut(f32),
+) {
+    let capture = match loaded_sources {
+        Some(Ok(capture)) => capture,
+        Some(Err(error)) => {
+            findings.push(Finding::new(
+                Category::Runtime,
+                Severity::Warn,
+                "Runtime attribution unavailable",
+                format!("The classloader agent could not read runtime stacks: {error}"),
+            ));
+            progress(1.0);
+            return;
+        }
+        None => {
+            progress(1.0);
+            return;
+        }
+    };
+    if capture.samples.is_empty() {
+        findings.push(Finding::new(
+            Category::Runtime,
+            Severity::Warn,
+            "Runtime attribution returned no samples",
+            "The agent did not capture any Java stack samples.",
+        ));
+        progress(1.0);
+        return;
+    }
+    let vanilla = find_vanilla_jar(capture, process);
+    let catalog = SourceCatalog::build(process, capture, vanilla.as_deref(), SourceMode::Originals);
+    let mut cache = SourceStatusCache::new();
+    let class_map: HashMap<&str, &crate::provenance::LoadedClass> = capture
+        .classes
+        .iter()
+        .map(|class| (class.name.as_str(), class))
+        .collect();
+    let mut class_status: HashMap<String, Option<SourceStatus>> = HashMap::new();
+    let mut source_hashes: HashMap<String, Option<(String, u64)>> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut frames = 0usize;
+    let mut verified = 0usize;
+    let mut unverified = 0usize;
+    let mut flagged = 0usize;
+    let mut skipped = 0usize;
+    let mut shown = 0usize;
+
+    for sample in &capture.samples {
+        for (index, frame) in sample.frames.iter().enumerate() {
+            frames += 1;
+            if frame.class_name.starts_with('[') || is_jdk_class(&frame.class_name) {
+                skipped += 1;
+                continue;
+            }
+            let class = class_map.get(frame.class_name.as_str()).copied();
+            let status = if let Some(cached) = class_status.get(&frame.class_name) {
+                cached.clone()
+            } else {
+                let value = if let Some(class) = class {
+                    let loaded_source = source_path(&class.code_source);
+                    let origin = loaded_source
+                        .as_ref()
+                        .and_then(|path| catalog.origin_for(path));
+                    let target = origin.as_deref().or(loaded_source.as_deref());
+                    target.map(|path| catalog.status(path, &mut cache, db, online))
+                } else {
+                    None
+                };
+                class_status.insert(frame.class_name.clone(), value.clone());
+                value
+            };
+            if let Some(class) = class {
+                if source_path(&class.code_source)
+                    .as_ref()
+                    .map(|path| {
+                        vanilla
+                            .as_ref()
+                            .map(|vanilla| same_path(path, vanilla))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+                {
+                    verified += 1;
+                    continue;
+                }
+            }
+            if status
+                .as_ref()
+                .map(|status| status.trust.acceptable())
+                .unwrap_or(false)
+            {
+                verified += 1;
+                continue;
+            }
+            if class.is_none() && generated_class_name(&frame.class_name) {
+                skipped += 1;
+                continue;
+            }
+            let thread_role = runtime_thread_role(&sample.thread);
+            let method_role = runtime_method_role(&frame.method);
+            let interesting = method_role.is_some()
+                || matches!(thread_role, "render" | "network" | "game" | "server");
+            if !interesting {
+                skipped += 1;
+                continue;
+            }
+            unverified += 1;
+            let key = format!(
+                "{}|{}|{}|{}",
+                sample.thread, frame.class_name, frame.method, thread_role
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            flagged += 1;
+            if shown >= 100 {
+                continue;
+            }
+            shown += 1;
+            let source_hash = if let Some(class) = class {
+                if let Some(cached) = source_hashes.get(&frame.class_name) {
+                    cached.clone()
+                } else {
+                    let value = class_source_hash(class);
+                    source_hashes.insert(frame.class_name.clone(), value.clone());
+                    value
+                }
+            } else {
+                None
+            };
+            let runtime = capture.runtime_bytes.get(&frame.class_name);
+            let bytecode = match (runtime, source_hash) {
+                (Some(runtime), Some((source, _))) if runtime.hash != source => format!(
+                    "runtime bytecode differs from source ({} bytes)",
+                    runtime.length
+                ),
+                (Some(runtime), Some(_)) => {
+                    format!("runtime bytecode matches source ({} bytes)", runtime.length)
+                }
+                (Some(runtime), None) => {
+                    format!("runtime bytecode captured ({} bytes)", runtime.length)
+                }
+                (None, Some((source, length))) => {
+                    format!("source bytecode {} ({} bytes)", &source[..12.min(source.len())], length)
+                }
+                (None, None) => "bytecode not captured".to_owned(),
+            };
+            let start = index.saturating_sub(2);
+            let end = (index + 3).min(sample.frames.len());
+            let stack = sample.frames[start..end]
+                .iter()
+                .map(|frame| format!("{}.{}", short_class_name(&frame.class_name), frame.method))
+                .collect::<Vec<_>>()
+                .join(" -> ");
+            let status_label = status
+                .as_ref()
+                .map(|status| status.label.as_str())
+                .unwrap_or("unattributed");
+            let code_source = class
+                .map(|class| class.code_source.as_str())
+                .unwrap_or("NONE");
+            let loader = class.map(|class| class.loader.as_str()).unwrap_or("unknown");
+            let location = if frame.file.is_empty() {
+                "unknown".to_owned()
+            } else {
+                format!("{}:{}", frame.file, frame.line)
+            };
+            let severity = if method_role.is_some()
+                || matches!(thread_role, "render" | "network")
+            {
+                Severity::Critical
+            } else {
+                Severity::Warn
+            };
+            findings.push(Finding::new(
+                Category::Runtime,
+                severity,
+                format!(
+                    "Unverified runtime frame: {}.{}",
+                    frame.class_name, frame.method
+                ),
+                format!(
+                    "thread: {} · role: {} · method: {} · at {} · {} · loader: {} · loaded from: {} · {} · stack: {}",
+                    sample.thread,
+                    thread_role,
+                    method_role.unwrap_or("none"),
+                    location,
+                    status_label,
+                    loader,
+                    code_source,
+                    bytecode,
+                    stack
+                ),
+            ));
+        }
+    }
+    findings.push(Finding::new(
+        Category::Runtime,
+        Severity::Info,
+        "Runtime attribution complete",
+        format!(
+            "{} stack sample(s) · {} frame(s) · {} verified · {} unverified · {} flagged · {} skipped",
+            capture.samples.len(),
+            frames,
+            verified,
+            unverified,
+            flagged,
+            skipped
+        ),
+    ));
+    progress(1.0);
+}
+
 fn is_refmap_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.contains(".refmap.") || lower.ends_with(".refmap.json")
@@ -3092,6 +3452,8 @@ fn scan_mixins(
     let empty = ProvenanceCapture {
         sources: Vec::new(),
         classes: Vec::new(),
+        samples: Vec::new(),
+        runtime_bytes: HashMap::new(),
     };
     let capture = match loaded_sources {
         Some(Ok(capture)) => capture,

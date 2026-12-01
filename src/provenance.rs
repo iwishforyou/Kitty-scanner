@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+
 use crate::scanner::JavaProcess;
 
 #[cfg(windows)]
@@ -32,15 +33,40 @@ pub struct LoadedClass {
 }
 
 #[derive(Clone, Debug)]
+pub struct StackFrame {
+    pub class_name: String,
+    pub method: String,
+    pub file: String,
+    pub line: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct StackSample {
+    pub thread: String,
+    pub frames: Vec<StackFrame>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeBytes {
+    pub hash: String,
+    pub length: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct ProvenanceCapture {
     pub sources: Vec<LoadedSource>,
     pub classes: Vec<LoadedClass>,
+    pub samples: Vec<StackSample>,
+    pub runtime_bytes: HashMap<String, RuntimeBytes>,
 }
 
-pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture, String> {
+pub fn capture_loaded_sources(
+    process: &JavaProcess,
+    sample_runtime: bool,
+) -> Result<ProvenanceCapture, String> {
     #[cfg(not(windows))]
     {
-        let _ = process;
+        let _ = (process, sample_runtime);
         Err("Classloader capture is Windows-only.".to_owned())
     }
 
@@ -53,19 +79,22 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture
 
         let temp = std::env::temp_dir().join("kittyscanner-provenance");
         fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
-        fs::write(temp.join("AttachLauncher.class"), AGENT_LAUNCHER)
-            .map_err(|e| e.to_string())?;
+        fs::write(
+            temp.join("AttachLauncher.class"),
+            AGENT_LAUNCHER,
+        )
+        .map_err(|e| e.to_string())?;
         let agent_path = temp.join("provenance-agent.jar");
         fs::write(&agent_path, AGENT_JAR).map_err(|e| e.to_string())?;
 
-        let report = temp.join(format!(
-            "report-{}-{}.tsv",
-            process.pid,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0)
-        ));
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let report = temp.join(format!("report-{}-{}.tsv", process.pid, stamp));
+        let stack_report = temp.join(format!("stacks-{}-{}.tsv", process.pid, stamp));
+        let bytecode_report = temp.join(format!("bytecode-{}-{}.tsv", process.pid, stamp));
+        let stack_done = PathBuf::from(format!("{}.done", stack_report.display()));
 
         let mut child = Command::new(&java)
             .arg("--add-modules")
@@ -76,6 +105,9 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture
             .arg(process.pid.to_string())
             .arg(&agent_path)
             .arg(&report)
+            .arg(&stack_report)
+            .arg(&bytecode_report)
+            .arg(if sample_runtime { "3000" } else { "0" })
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -104,6 +136,23 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture
 
         let text = fs::read_to_string(&report).map_err(|e| e.to_string())?;
         let _ = fs::remove_file(&report);
+
+        let (samples, runtime_bytes) = if sample_runtime {
+            let started = Instant::now();
+            while !stack_done.exists() && started.elapsed() < Duration::from_secs(10) {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let stack_text = fs::read_to_string(&stack_report).unwrap_or_default();
+            let bytecode_text = fs::read_to_string(&bytecode_report).unwrap_or_default();
+            let samples = parse_stack_samples(&stack_text);
+            let runtime_bytes = parse_runtime_bytes(&bytecode_text);
+            let _ = fs::remove_file(&stack_report);
+            let _ = fs::remove_file(&bytecode_report);
+            let _ = fs::remove_file(&stack_done);
+            (samples, runtime_bytes)
+        } else {
+            (Vec::new(), HashMap::new())
+        };
 
         let mut sources: HashMap<PathBuf, u64> = HashMap::new();
         let mut classes = Vec::new();
@@ -167,8 +216,74 @@ pub fn capture_loaded_sources(process: &JavaProcess) -> Result<ProvenanceCapture
         Ok(ProvenanceCapture {
             sources: out,
             classes,
+            samples,
+            runtime_bytes,
         })
     }
+}
+
+fn parse_stack_samples(text: &str) -> Vec<StackSample> {
+    let mut samples = Vec::new();
+    let mut current: Option<StackSample> = None;
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        match fields.next() {
+            Some("S") => {
+                if let Some(sample) = current.take() {
+                    samples.push(sample);
+                }
+                let thread = fields.next().unwrap_or("").to_owned();
+                current = Some(StackSample {
+                    thread,
+                    frames: Vec::new(),
+                });
+            }
+            Some("F") => {
+                if let Some(sample) = current.as_mut() {
+                    let class_name = fields.next().unwrap_or("").to_owned();
+                    let method = fields.next().unwrap_or("").to_owned();
+                    let file = fields.next().unwrap_or("").to_owned();
+                    let line = fields.next().and_then(|value| value.parse().ok()).unwrap_or(-1);
+                    sample.frames.push(StackFrame {
+                        class_name,
+                        method,
+                        file,
+                        line,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(sample) = current {
+        samples.push(sample);
+    }
+    samples
+}
+
+fn parse_runtime_bytes(text: &str) -> HashMap<String, RuntimeBytes> {
+    let mut bytes = HashMap::new();
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        if fields.next() != Some("B") {
+            continue;
+        }
+        let Some(name) = fields.next() else {
+            continue;
+        };
+        let Some(hash) = fields.next() else {
+            continue;
+        };
+        let length = fields.next().and_then(|value| value.parse().ok()).unwrap_or(0);
+        bytes.insert(
+            name.to_owned(),
+            RuntimeBytes {
+                hash: hash.to_owned(),
+                length,
+            },
+        );
+    }
+    bytes
 }
 
 #[cfg(windows)]

@@ -51,6 +51,7 @@ struct Checks {
     class_matching: bool,
     mixins: bool,
     bytecode: bool,
+    runtime: bool,
 }
 
 impl Default for Checks {
@@ -69,6 +70,7 @@ impl Default for Checks {
             class_matching: true,
             mixins: true,
             bytecode: true,
+            runtime: true,
         }
     }
 }
@@ -89,6 +91,7 @@ impl Checks {
             self.class_matching,
             self.mixins,
             self.bytecode,
+            self.runtime,
         ]
         .into_iter()
         .filter(|enabled| *enabled)
@@ -110,6 +113,7 @@ impl Checks {
             class_matching: self.class_matching,
             mixins: self.mixins,
             bytecode_heuristics: self.bytecode,
+            runtime_attribution: self.runtime,
         }
     }
 }
@@ -129,6 +133,7 @@ enum RowKind {
     ClassMatching,
     Mixins,
     Bytecode,
+    Runtime,
     Hosts,
 }
 
@@ -148,6 +153,7 @@ impl RowKind {
             Self::ClassMatching => "class-matching",
             Self::Mixins => "mixins",
             Self::Bytecode => "bytecode",
+            Self::Runtime => "runtime",
             Self::Hosts => "hosts",
         }
     }
@@ -167,6 +173,7 @@ impl RowKind {
             Self::ClassMatching => "Class matching",
             Self::Mixins => "Mixin scanning",
             Self::Bytecode => "Bytecode heuristics",
+            Self::Runtime => "Runtime attribution",
             Self::Hosts => "Hosts file scanning",
         }
     }
@@ -193,6 +200,7 @@ impl RowKind {
             Self::ClassMatching => Some(checks.class_matching),
             Self::Mixins => Some(checks.mixins),
             Self::Bytecode => Some(checks.bytecode),
+            Self::Runtime => Some(checks.runtime),
             Self::Hosts => Some(checks.hosts),
             Self::Hash => None,
         }
@@ -212,6 +220,7 @@ impl RowKind {
             Self::ClassMatching => checks.class_matching = value,
             Self::Mixins => checks.mixins = value,
             Self::Bytecode => checks.bytecode = value,
+            Self::Runtime => checks.runtime = value,
             Self::Hosts => checks.hosts = value,
             Self::Hash => {}
         }
@@ -395,7 +404,7 @@ impl KittyScannerApp {
             SOFT_TEXT,
         );
 
-        let mut rows = Vec::with_capacity(14);
+        let mut rows = Vec::with_capacity(15);
         let mut row_y = content.top() + 94.0;
         push_row(&mut rows, RowKind::Javaw, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::Hash, &mut row_y, content, 36.0);
@@ -412,6 +421,7 @@ impl KittyScannerApp {
         push_row(&mut rows, RowKind::ClassMatching, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::Mixins, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::Bytecode, &mut row_y, content, 36.0);
+        push_row(&mut rows, RowKind::Runtime, &mut row_y, content, 36.0);
         push_row(&mut rows, RowKind::Hosts, &mut row_y, content, 36.0);
 
         let modal_open = self.modal_open();
