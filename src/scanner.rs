@@ -402,9 +402,9 @@ fn run_scan(
         findings.push(Finding::new(
             Category::Mods,
             Severity::Critical,
-            "JVM agent attach skipped for unsafe mod",
+            "Anti-tampering mod detected; some checks disabled",
             format!(
-                "{detail} · Class, mixin, and runtime checks were skipped to avoid anti-scan behavior. Remove the mod and scan again."
+                "{detail} · A mod with anti-tampering/native-payload behavior was detected, so JVM agent attach was skipped to keep the game running. Disabled checks: class matching, runtime attribution, and bytecode heuristics. Mods, mixins, memory, native code, DNS, hosts, and JVM arguments still scan. Remove the mod for a full scan."
             ),
         ));
     }
@@ -413,6 +413,16 @@ fn run_scan(
     } else {
         None
     };
+    if let Some(Err(error)) = loaded_sources.as_ref() {
+        findings.push(Finding::new(
+            Category::Mods,
+            Severity::Critical,
+            "JVM agent blocked by anti-tampering protection",
+            format!(
+                "The scanner could not attach to the JVM: {error}. A loaded mod may be using anti-tampering/anti-scan protection that refuses scanner access. Disabled or incomplete checks: class matching, runtime attribution, and bytecode heuristics. Other checks will still run. Remove untrusted mods and try again."
+            ),
+        ));
+    }
     let mut online = OnlineValidator::new();
 
     for (index, (step, span)) in steps.iter().enumerate() {
