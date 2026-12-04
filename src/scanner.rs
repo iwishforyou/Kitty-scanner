@@ -394,17 +394,28 @@ fn run_scan(
         Vec::new()
     };
     if !agent_blocked.is_empty() {
-        let detail = agent_blocked
-            .iter()
-            .map(|(path, reason)| format!("{} ({reason})", path.display()))
-            .collect::<Vec<_>>()
-            .join(" · ");
+        for (path, reason) in &agent_blocked {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            findings.push(Finding::new(
+                Category::Mods,
+                Severity::Critical,
+                format!("Anti-tampering mod: {name}"),
+                format!(
+                    "Path: {} · Indicators: {reason} · JVM agent attach was skipped to keep the game running. Disabled checks: class matching, runtime attribution, and bytecode heuristics. Mods, mixins, memory, native code, DNS, hosts, and JVM arguments still scan. Remove this mod for a full scan.",
+                    path.display()
+                ),
+            ));
+        }
         findings.push(Finding::new(
             Category::Mods,
-            Severity::Critical,
-            "Anti-tampering mod detected; some checks disabled",
+            Severity::Warn,
+            "Some checks disabled by anti-tampering mod",
             format!(
-                "{detail} · A mod with anti-tampering/native-payload behavior was detected, so JVM agent attach was skipped to keep the game running. Disabled checks: class matching, runtime attribution, and bytecode heuristics. Mods, mixins, memory, native code, DNS, hosts, and JVM arguments still scan. Remove the mod for a full scan."
+                "{} unsafe mod(s) detected. Class matching, runtime attribution, and bytecode heuristics are disabled for this scan.",
+                agent_blocked.len()
             ),
         ));
     }
@@ -414,12 +425,18 @@ fn run_scan(
         None
     };
     if let Some(Err(error)) = loaded_sources.as_ref() {
+        let recent = recent_mod_names(process);
+        let hint = if recent.is_empty() {
+            String::new()
+        } else {
+            format!(" Recent mods: {}.", recent.join(", "))
+        };
         findings.push(Finding::new(
             Category::Mods,
             Severity::Critical,
             "JVM agent blocked by anti-tampering protection",
             format!(
-                "The scanner could not attach to the JVM: {error}. A loaded mod may be using anti-tampering/anti-scan protection that refuses scanner access. Disabled or incomplete checks: class matching, runtime attribution, and bytecode heuristics. Other checks will still run. Remove untrusted mods and try again."
+                "The scanner could not attach to the JVM: {error}. A loaded mod may be using anti-tampering/anti-scan protection that refuses scanner access. Disabled or incomplete checks: class matching, runtime attribution, and bytecode heuristics. Other checks will still run.{hint} Remove untrusted mods and try again."
             ),
         ));
     }
@@ -4742,6 +4759,27 @@ fn preflight_agent_block(
         }
     }
     blocked
+}
+
+fn recent_mod_names(process: &JavaProcess) -> Vec<String> {
+    let Some(mods) = find_mods_dir(process) else {
+        return Vec::new();
+    };
+    let (mut jars, _) = collect_enabled_mod_jars(&mods);
+    jars.sort_by_key(|path| {
+        std::cmp::Reverse(
+            std::fs::metadata(path)
+                .and_then(|metadata| metadata.modified())
+                .ok(),
+        )
+    });
+    jars.into_iter()
+        .take(5)
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect()
 }
 
 fn find_latest_log(process: &JavaProcess) -> Option<PathBuf> {
