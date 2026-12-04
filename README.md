@@ -26,6 +26,8 @@ The scanner is a desktop app built in Rust with egui. It scans JVM memory, check
 - Captures final bytecode hashes for classes loaded during the sampling window
 - Checks JIT code-cache-aware native integrity, unbacked executable memory, and patched module entry points
 - Automatically skips JVM agent attach for mods with anti-scan/native-payload indicators, so the scanner stays usable without restarting the game
+- Recursively inspects nested JARs for anti-tampering mods and reports the full `outer.jar!/nested.jar` path
+- Falls back to classpath hashing and online verification when JVM agent access is blocked
 - Checks the Windows DNS resolver cache for known client domains
 - Checks the Windows hosts file for known client domains
 - Filters signature matches found in `logs/latest.log`
@@ -122,7 +124,8 @@ When online verification is enabled, the scanner sends file hashes only to Modri
 - Class matching uses the class files from each loaded class's code source. The JDK does not expose currently transformed bytecode, so runtime mixin transformations are audited through the mixin scan instead.
 - Class and mixin verification is strict: offline checks, unknown hashes, and mods/libraries missing from Modrinth or the checked Maven repositories are reported.
 - Bytecode heuristics only report dangerous API use when the containing class comes from an unverified source, which keeps verified libraries from being flagged for normal reflection or instrumentation use.
-- If an unsafe anti-scan/native-payload mod is detected in the mods folder, the scanner skips JVM agent attach to avoid crashing or killing the game. Non-agent checks still run, including mods, mixins, memory, native code, DNS, hosts, and JVM arguments.
+- If an unsafe anti-scan/native-payload mod is detected in the mods folder or nested inside another mod, the scanner skips JVM agent attach to avoid crashing or killing the game. The finding includes the outer jar and nested entry path.
+- When agent access is blocked, top-level mod hashes, nested mod hashes, and classpath library hashes still use the local hash database and online Modrinth/Maven checks. Mods, mixins, memory, native code, DNS, hosts, and JVM arguments still run.
 - Runtime attribution covers a short sampling window; short-lived or idle cheat threads may not be observed.
 - Final bytecode capture covers classes loaded or transformed during that sampling window. Classes already loaded before the agent attaches are attributed through their code source.
 - JIT code-cache exclusion requires `jcmd`; without it, unbacked executable detection is skipped to avoid flagging JIT pages.

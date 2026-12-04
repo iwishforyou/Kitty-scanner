@@ -394,18 +394,18 @@ fn run_scan(
         Vec::new()
     };
     if !agent_blocked.is_empty() {
-        for (path, reason) in &agent_blocked {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
+        for (display, reason) in &agent_blocked {
+            let name = display
+                .rsplit(['\\', '/'])
+                .next()
+                .unwrap_or(display)
+                .to_owned();
             findings.push(Finding::new(
                 Category::Mods,
                 Severity::Critical,
                 format!("Anti-tampering mod: {name}"),
                 format!(
-                    "Path: {} · Indicators: {reason} · JVM agent attach was skipped to keep the game running. Disabled checks: class matching, runtime attribution, and bytecode heuristics. Mods, mixins, memory, native code, DNS, hosts, and JVM arguments still scan. Remove this mod for a full scan.",
-                    path.display()
+                    "Path: {display} · Indicators: {reason} · JVM agent attach was skipped to keep the game running. Disabled checks: class matching, runtime attribution, and bytecode heuristics. Mods, mixins, memory, native code, DNS, hosts, and JVM arguments still scan. Remove this mod for a full scan."
                 ),
             ));
         }
@@ -4511,24 +4511,34 @@ fn scan_loaded_libraries(
     online: &mut OnlineValidator,
     mut progress: impl FnMut(f32),
 ) {
-    let sources = match loaded_sources {
-        Some(Ok(capture)) => &capture.sources,
+    let sources: Vec<LoadedSource> = match loaded_sources {
+        Some(Ok(capture)) => capture.sources.clone(),
         Some(Err(error)) => {
             findings.push(Finding::new(
                 Category::Libraries,
                 Severity::Warn,
-                "Loaded-library provenance unavailable",
+                "Loaded-library provenance unavailable; using classpath fallback",
                 format!(
-                    "The classloader agent could not read loaded jar sources: {error}"
+                    "The classloader agent could not read loaded jar sources: {error}. Hash and online verification will use the process classpath instead."
                 ),
             ));
-            progress(1.0);
-            return;
+            classpath_entries(process)
+                .into_iter()
+                .filter(|path| is_archive(path))
+                .map(|path| LoadedSource {
+                    path,
+                    class_count: 1,
+                })
+                .collect()
         }
-        None => {
-            progress(1.0);
-            return;
-        }
+        None => classpath_entries(process)
+            .into_iter()
+            .filter(|path| is_archive(path))
+            .map(|path| LoadedSource {
+                path,
+                class_count: 1,
+            })
+            .collect(),
     };
 
     let files: Vec<&LoadedSource> = sources
@@ -4658,9 +4668,9 @@ fn scan_loaded_libraries(
     ));
 }
 
-fn suspicious_agent_hostile_jar(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut archive = zip::ZipArchive::new(file).ok()?;
+fn archive_agent_hostile_reason<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+) -> Option<String> {
     let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
     let native_payload = names.iter().any(|name| {
         let lower = name.to_ascii_lowercase();
@@ -4669,7 +4679,10 @@ fn suspicious_agent_hostile_jar(path: &Path) -> Option<String> {
             || lower.ends_with(".so")
             || lower.ends_with(".dylib")
     });
-    let prelaunch = read_jar_text(path, "fabric.mod.json")
+    let prelaunch = names
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case("fabric.mod.json"))
+        .and_then(|name| read_archive_text(archive, name))
         .map(|text| text.contains("\"preLaunch\""))
         .unwrap_or(false);
     if !native_payload && !prelaunch {
@@ -4733,29 +4746,105 @@ fn suspicious_agent_hostile_jar(path: &Path) -> Option<String> {
     }
 }
 
+fn push_blocked(blocked: &mut Vec<(String, String)>, display: String, reason: String) {
+    if !blocked.iter().any(|(existing, _)| existing == &display) {
+        blocked.push((display, reason));
+    }
+}
+
+fn inspect_nested_unsafe<R: Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    display: &str,
+    depth: usize,
+    known: Option<&HashSet<String>>,
+    blocked: &mut Vec<(String, String)>,
+) {
+    if depth > 3 {
+        return;
+    }
+    let names: Vec<String> = archive
+        .file_names()
+        .filter(|name| is_nested_jar_entry(name))
+        .map(str::to_owned)
+        .collect();
+    for name in names {
+        let Ok(mut entry) = archive.by_name(&name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if entry.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        drop(entry);
+        let nested_display = format!("{display}!/{name}");
+        if let Some(known) = known {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let digest = hasher.finalize();
+            if known.contains(&hex_bytes(digest.as_slice())) {
+                push_blocked(
+                    blocked,
+                    nested_display.clone(),
+                    "known malicious hash".to_owned(),
+                );
+            }
+        }
+        let Ok(mut nested) = zip::ZipArchive::new(std::io::Cursor::new(bytes)) else {
+            continue;
+        };
+        if let Some(reason) = archive_agent_hostile_reason(&mut nested) {
+            push_blocked(blocked, nested_display.clone(), reason);
+        }
+        inspect_nested_unsafe(
+            &mut nested,
+            &nested_display,
+            depth + 1,
+            known,
+            blocked,
+        );
+    }
+}
+
+fn inspect_mod_jar(path: &Path, known: Option<&HashSet<String>>) -> Vec<(String, String)> {
+    let display = path.to_string_lossy().into_owned();
+    let mut blocked = Vec::new();
+    if let Some(known) = known {
+        if let Ok(hashes) = hash_file_full(path) {
+            if known.contains(&hashes.sha256) {
+                push_blocked(
+                    &mut blocked,
+                    display.clone(),
+                    "known malicious hash".to_owned(),
+                );
+            }
+        }
+    }
+    let Ok(file) = File::open(path) else {
+        return blocked;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(file) else {
+        return blocked;
+    };
+    if let Some(reason) = archive_agent_hostile_reason(&mut archive) {
+        push_blocked(&mut blocked, display.clone(), reason);
+    }
+    inspect_nested_unsafe(&mut archive, &display, 0, known, &mut blocked);
+    blocked
+}
+
 fn preflight_agent_block(
     process: &JavaProcess,
     db: Option<&SignatureDb>,
-) -> Vec<(PathBuf, String)> {
+) -> Vec<(String, String)> {
     let Some(mods) = find_mods_dir(process) else {
         return Vec::new();
     };
     let (jars, _) = collect_enabled_mod_jars(&mods);
+    let known = db.map(|db| &db.known_hashes);
     let mut blocked = Vec::new();
     for jar in jars {
-        let mut reason = None;
-        if let Some(db) = db {
-            if let Ok(hashes) = hash_file_full(&jar) {
-                if db.known_hashes.contains(&hashes.sha256) {
-                    reason = Some("known malicious hash".to_owned());
-                }
-            }
-        }
-        if reason.is_none() {
-            reason = suspicious_agent_hostile_jar(&jar);
-        }
-        if let Some(reason) = reason {
-            blocked.push((jar, reason));
+        for (display, reason) in inspect_mod_jar(&jar, known) {
+            push_blocked(&mut blocked, display, reason);
         }
     }
     blocked
