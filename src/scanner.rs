@@ -381,14 +381,34 @@ fn run_scan(
         }
     };
 
-    let loaded_sources = if options.library
+    let needs_capture = options.library
         || options.jvm_agents
         || options.class_provenance
         || options.class_matching
         || options.mixins
         || options.bytecode_heuristics
-        || options.runtime_attribution
-    {
+        || options.runtime_attribution;
+    let agent_blocked = if needs_capture {
+        preflight_agent_block(process, db.as_ref())
+    } else {
+        Vec::new()
+    };
+    if !agent_blocked.is_empty() {
+        let detail = agent_blocked
+            .iter()
+            .map(|(path, reason)| format!("{} ({reason})", path.display()))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        findings.push(Finding::new(
+            Category::Mods,
+            Severity::Critical,
+            "JVM agent attach skipped for unsafe mod",
+            format!(
+                "{detail} · Class, mixin, and runtime checks were skipped to avoid anti-scan behavior. Remove the mod and scan again."
+            ),
+        ));
+    }
+    let loaded_sources = if needs_capture && agent_blocked.is_empty() {
         Some(capture_loaded_sources(process, options.runtime_attribution))
     } else {
         None
@@ -4609,6 +4629,109 @@ fn scan_loaded_libraries(
             "{verified} verified · {unverified} unverified · {changed} changed after launch · {bad} malicious/mismatched"
         ),
     ));
+}
+
+fn suspicious_agent_hostile_jar(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let names: Vec<String> = archive.file_names().map(str::to_owned).collect();
+    let native_payload = names.iter().any(|name| {
+        let lower = name.to_ascii_lowercase();
+        lower.ends_with(".bin")
+            || lower.ends_with(".dll")
+            || lower.ends_with(".so")
+            || lower.ends_with(".dylib")
+    });
+    let prelaunch = read_jar_text(path, "fabric.mod.json")
+        .map(|text| text.contains("\"preLaunch\""))
+        .unwrap_or(false);
+    if !native_payload && !prelaunch {
+        return None;
+    }
+    let mut runtime = false;
+    let mut halt = false;
+    let mut process = false;
+    let mut classloader = false;
+    let mut network = false;
+    let mut crypto = false;
+    for name in names.iter().filter(|name| name.ends_with(".class")) {
+        let Ok(mut entry) = archive.by_name(name) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if entry.read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        runtime |= text.contains("java/lang/Runtime");
+        halt |= text.contains("halt");
+        process |= text.contains("java/lang/ProcessBuilder")
+            || text.contains("java/lang/ProcessHandle")
+            || text.contains("java/lang/Process");
+        classloader |= text.contains("java/lang/ClassLoader")
+            && (text.contains("defineClass") || text.contains("getPlatformClassLoader"));
+        network |= text.contains("java/net/Socket")
+            || text.contains("javax/net/ssl/SSLSocketFactory");
+        crypto |= text.contains("javax/crypto") || text.contains("SecretKeySpec");
+        if runtime && halt && process && classloader && network && crypto {
+            break;
+        }
+    }
+    let mut score = 0u32;
+    let mut reasons = Vec::new();
+    if native_payload {
+        score += 2;
+        reasons.push("native payload");
+    }
+    if runtime && halt {
+        score += 2;
+        reasons.push("runtime shutdown");
+    }
+    if process {
+        score += 1;
+        reasons.push("process control");
+    }
+    if classloader {
+        score += 1;
+        reasons.push("classloader manipulation");
+    }
+    if network && crypto {
+        score += 1;
+        reasons.push("authenticated network code");
+    }
+    if score >= 4 {
+        Some(reasons.join(", "))
+    } else {
+        None
+    }
+}
+
+fn preflight_agent_block(
+    process: &JavaProcess,
+    db: Option<&SignatureDb>,
+) -> Vec<(PathBuf, String)> {
+    let Some(mods) = find_mods_dir(process) else {
+        return Vec::new();
+    };
+    let (jars, _) = collect_enabled_mod_jars(&mods);
+    let mut blocked = Vec::new();
+    for jar in jars {
+        let mut reason = None;
+        if let Some(db) = db {
+            if let Ok(hashes) = hash_file_full(&jar) {
+                if db.known_hashes.contains(&hashes.sha256) {
+                    reason = Some("known malicious hash".to_owned());
+                }
+            }
+        }
+        if reason.is_none() {
+            reason = suspicious_agent_hostile_jar(&jar);
+        }
+        if let Some(reason) = reason {
+            blocked.push((jar, reason));
+        }
+    }
+    blocked
 }
 
 fn find_latest_log(process: &JavaProcess) -> Option<PathBuf> {
